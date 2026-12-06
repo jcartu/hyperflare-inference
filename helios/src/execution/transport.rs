@@ -1179,7 +1179,25 @@ impl GraphExecutor {
             return Ok(None);
         };
         match frame.transferred.completed() {
-            Ok(false) => return Ok(None),
+            Ok(false) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let pending = frame.pending.as_ref().unwrap();
+                    if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
+                        if let Some(engram) = &resources.engram {
+                            if let Err(error) = engram.flush() {
+                                self.poison = Some(error.clone());
+                                return Err(error);
+                            }
+                            if let Err(error) = resources.model.flush_pending() {
+                                self.poison = Some(error.clone());
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
             Err(error) => {
                 self.poison = Some(error.clone());
                 return Err(error);

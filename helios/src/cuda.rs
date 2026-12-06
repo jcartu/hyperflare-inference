@@ -177,6 +177,8 @@ struct Driver {
     set_context: SetContext,
     get_device: GetDevice,
     stream_create: StreamCreate,
+    #[cfg(target_os = "windows")]
+    stream_query: StreamOperation,
     stream_synchronize: StreamOperation,
     stream_destroy: StreamOperation,
     graph_launch: GraphLaunch,
@@ -253,6 +255,8 @@ impl Driver {
                 set_context: symbol!("cuCtxSetCurrent"),
                 get_device: symbol!("cuCtxGetDevice"),
                 stream_create: symbol!("cuStreamCreate"),
+                #[cfg(target_os = "windows")]
+                stream_query: symbol!("cuStreamQuery"),
                 stream_synchronize: symbol!("cuStreamSynchronize"),
                 stream_destroy: symbol!("cuStreamDestroy_v2"),
                 graph_launch: symbol!("cuGraphLaunch"),
@@ -1125,6 +1129,19 @@ impl Stream {
         })
     }
 
+    /// Non-blocking stream status query (`Ok(true)` if idle, `Ok(false)` if work is still queued).
+    #[cfg(target_os = "windows")]
+    pub(crate) fn query(&self) -> Result<bool> {
+        let code = unsafe { (self.driver.stream_query)(self.handle as Handle) };
+        classify_query_status(code, |c| self.driver.check("cuStreamQuery", c))
+    }
+
+    /// Issue a non-blocking `cuStreamQuery` to prompt WDDM batch submission without waiting.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn flush_pending(&self) -> Result<()> {
+        self.query().map(|_| ())
+    }
+
     pub(crate) fn synchronize(&self) -> Result<()> {
         self.driver.check("cuStreamSynchronize", unsafe {
             (self.driver.stream_synchronize)(self.handle as Handle)
@@ -1383,11 +1400,7 @@ impl Event {
 
     pub(crate) fn completed(&self) -> Result<bool> {
         let status = unsafe { (self.driver.event_query)(self.handle as Handle) };
-        if status == 600 {
-            return Ok(false);
-        }
-        self.driver.check("cuEventQuery", status)?;
-        Ok(true)
+        classify_query_status(status, |c| self.driver.check("cuEventQuery", c))
     }
 }
 
@@ -1470,9 +1483,26 @@ impl Drop for Stream {
     }
 }
 
+const CUDA_ERROR_NOT_READY: c_int = 600;
+
+fn classify_query_status(code: c_int, check: impl FnOnce(c_int) -> Result<()>) -> Result<bool> {
+    match code {
+        0 => Ok(true),
+        CUDA_ERROR_NOT_READY => Ok(false),
+        other => check(other).map(|()| false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_query_status_distinguishes_ready_not_ready_and_error() {
+        assert!(classify_query_status(0, |_| Ok(())).unwrap());
+        assert!(!classify_query_status(CUDA_ERROR_NOT_READY, |_| unreachable!()).unwrap());
+        assert!(classify_query_status(700, |_| Err("illegal memory access".into())).is_err());
+    }
 
     #[test]
     fn copy_attributes_match_the_driver_layout() {

@@ -1024,6 +1024,18 @@ impl Transfers {
                 // The consumer is enqueued before a following submission re-records this event.
                 transfer.stream.record_borrowed(transfer.event)?;
             }
+            // On Windows WDDM, issue a non-blocking cuStreamQuery before launching the
+            // consuming graph to prompt submission of the pending wait_value/upload/event
+            // batch ahead of the graph-internal EventWaitNode.
+            #[cfg(target_os = "windows")]
+            transfer.stream.flush_pending()?;
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    pub fn flush(&self) -> Result<()> {
+        for transfer in &self.layers {
+            transfer.stream.flush_pending()?;
         }
         Ok(())
     }
