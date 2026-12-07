@@ -15,7 +15,7 @@ import threading
 MODEL = Path(__file__).resolve().parent
 ROOT = MODEL.parent.parent
 PRINT_LOCK = threading.Lock()
-TEST = "scheduler::lifecycle_tests::scheduler_matches_lifecycle_model"
+TEST = "scheduler::lifecycle_tests::"
 RANK_TEST = "execution::threaded::protocol_tests::rank_coordinator_matches_model"
 DISPATCH_RING_TEST = "execution::threaded::tests::dispatch_ring_matches_model_edges"
 DISPATCH_RING_SUITE = "execution::threaded::tests::"
@@ -182,7 +182,7 @@ def check_observations(output, directory, java, jar, module, prefix, width, *, j
 def run_observed_checks(test_bin, directory, java, jar, jobs):
     def run_rust(check):
         module, test, prefix, width = check
-        exact = ["--exact"] if test == TEST else []
+        exact = ["--exact"] if test == TEST and not test.endswith("::") else []
         output = run([str(test_bin), test] + exact + ["--nocapture"])
         return module, parse_observations(output, module, prefix, width)
 
@@ -252,7 +252,7 @@ def check_mutations(cargo, source, test, mutations):
                 raise RuntimeError(f"update the {name} mutation for {source}")
             source.write_text(original.replace(needle, replacement, 1))
             try:
-                run(cargo + [test, "--"] + (["--exact"] if test == TEST else []))
+                run(cargo + [test, "--"] + (["--exact"] if test == TEST and not test.endswith("::") else []))
             except subprocess.CalledProcessError as failure:
                 if expected not in failure.output:
                     raise RuntimeError(f"{name} failed for an unexpected reason") from failure
@@ -874,6 +874,99 @@ def main():
                  "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted D2H must not overwrite live/reused completion slot"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/model/packing.rs",
+                "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
+                [
+                    ("packed prefill image lane bypass",
+                     "                if live.image_slot.is_some() {\n"
+                     "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
+                     "                }",
+                     "                if false {\n"
+                     "                    return Err(\"packed prefill graph does not support image-conditioned lanes\".into());\n"
+                     "                }",
+                     "packed prefill must reject image-conditioned lanes"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "model::tests::packed_prefill_contract_validation_and_multi_lane_packing",
+                [
+                    ("packed prefill aggregate token cap bypass",
+                     "                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))\n"
+                     "                    .is_none_or(|sum| sum > self.packed_token_capacity)",
+                     "                    .try_fold(0usize, |sum, lane| sum.checked_add(lane.tokens))\n"
+                     "                    .is_none()",
+                     "packed prefill must enforce aggregate packed token capacity"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler.rs",
+                "scheduler::lifecycle_tests::packed_prefill_scheduler_matches_lifecycle_model",
+                [
+                    ("packed prefill non-terminal classification bypass",
+                     "        if batch <= 1 {\n"
+                     "            self.is_non_terminal_prefill(kind, capacity)\n"
+                     "        } else {\n"
+                     "            kind == GraphKind::Prefill\n"
+                     "                && self\n"
+                     "                    .packed_prefill_catalog\n"
+                     "                    .binary_search_by_key(\n"
+                     "                        &(GraphKind::TerminalPrefill as u8, batch, capacity, packed),\n"
+                     "                        |&(k, b, w, p)| (k as u8, b, w, p),\n"
+                     "                    )\n"
+                     "                    .is_ok()\n"
+                     "        }",
+                     "        if batch <= 1 {\n"
+                     "            self.is_non_terminal_prefill(kind, capacity)\n"
+                     "        } else {\n"
+                     "            false\n"
+                     "        }",
+                     "missing packed-prefill lifecycle coverage"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/checkpoints.rs",
+                "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
+                [
+                    ("packed prefill cumulative snapshot pool advance bypass",
+                     "                if let Some(committed) = committed_quote {\n"
+                     "                    pool.apply_quote(&committed);\n"
+                     "                }",
+                     "                let _ = committed_quote;",
+                     "packed prefill lanes must reserve disjoint snapshots without storage skips"),
+                    ("packed prefill anchor wait_snapshots bypass",
+                     "                    && self.pending_resources(self.decode_growth_pages(), plan.wait_snapshots)",
+                     "                    && self.pending_resources(self.decode_growth_pages(), 1)",
+                     "retiring only a KV page must not trigger anchor wait for a 2nd snapshot"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/scheduler/cache_memory.rs",
+                "scheduler::policy_tests::packed_prefill_multi_lane_checkpoint_captures_and_anchor_waiting",
+                [
+                    ("snapshot quote pool eviction advance bypass",
+                     "        for &id in &quote.victims {\n"
+                     "            let _ = self.cache.evict_checkpoint(id);\n"
+                     "        }",
+                     "        let _ = &quote.victims;",
+                     "self.free_snapshots.remove(&id)"),
+                    ("snapshot quote pool alias backing accounting bypass",
+                     "                    if let Some(slot) = self.backing.get_mut(page as usize)\n"
+                     "                        && *slot\n"
+                     "                    {\n"
+                     "                        *slot = false;\n"
+                     "                        self.available_pages -= 1;\n"
+                     "                    }",
+                     "                    let _ = page;",
+                     "lane 1 must see lane 0's aliased backing consumption and cp1's retained refs under growth pressure 6"),
+                ],
+            )
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
 

@@ -56,6 +56,39 @@ pub struct RoceSpec {
     /// Per-rank capacity of the variable-length all-gather area (0 without one).
     pub varlen_bytes: u64,
     pub ctrl_offset: u64,
+    /// True when any captured graph in this rank launches a closed-ring 1-hop collective kernel
+    /// (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires `Shape::Ring`
+    /// (`--roce-ring --roce-proxy`).
+    pub requires_closed_ring_proxy: bool,
+}
+
+/// Returns true when a captured CUDA function symbol is a RoCEnante closed-ring 1-hop
+/// collective kernel (`RoceRing2AllReduceLaunch` for `KIND_RING2_STEP1/2`, or
+/// `_RoceRingScatterGatherLaunch` for `KIND_RING_RS/AG/RSAG`).
+fn is_closed_ring_collective_symbol(symbol: &str) -> bool {
+    symbol.contains("RoceRing2AllReduceLaunch") || symbol.contains("RoceRingScatterGatherLaunch")
+}
+
+pub(super) fn core_uses_closed_ring_collectives(core: &super::format::Core) -> bool {
+    let referenced: HashSet<usize> = core
+        .graphs
+        .iter()
+        .flat_map(|graph| graph.functions.iter().copied())
+        .collect();
+    core.functions
+        .iter()
+        .any(|f| referenced.contains(&f.id) && is_closed_ring_collective_symbol(&f.symbol))
+}
+
+fn bundle_uses_closed_ring_collectives(bundle: &protobuf::wire::BundleIndex) -> bool {
+    bundle.graphs.iter().any(|graph| {
+        graph.functions.iter().any(|&id| {
+            usize::try_from(id)
+                .ok()
+                .and_then(|idx| bundle.functions.get(idx))
+                .is_some_and(|f| is_closed_ring_collective_symbol(&f.symbol))
+        })
+    })
 }
 
 fn roce_spec(
@@ -74,6 +107,7 @@ fn roce_spec(
         pipe_bytes: wire.pipe_bytes,
         varlen_bytes: wire.varlen_bytes,
         ctrl_offset: wire.ctrl_offset,
+        requires_closed_ring_proxy: core_uses_closed_ring_collectives(core),
     };
     let within = |address: u64, nbytes: u64, memory: super::format::Memory| {
         core.allocations.iter().any(|a| {
@@ -217,6 +251,19 @@ pub fn core_cluster(core: &AuthorizedCore) -> Option<(usize, String)> {
         AuthorizedKind::Payload(payload) => {
             payload.cluster().map(|c| (c.world as usize, c.export_id))
         }
+    }
+}
+
+/// Whether any captured graph in the authorized core invokes a closed-ring 1-hop RoCE
+/// collective kernel (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) that requires
+/// `--roce-ring --roce-proxy` (`Shape::Ring`).
+pub fn core_requires_closed_ring_proxy(core: &AuthorizedCore) -> bool {
+    match &core.kind {
+        AuthorizedKind::Legacy { index, .. } => index
+            .ranks
+            .iter()
+            .any(bundle_uses_closed_ring_collectives),
+        AuthorizedKind::Payload(payload) => payload.requires_closed_ring_proxy(),
     }
 }
 
@@ -566,7 +613,6 @@ impl NativeModel {
             .flat_map(|(index, _)| &index.tables)
             .any(|table| table.planes.scales.is_some());
         options.validate_embedding_resident_scales(!engram.is_empty(), has_scale_planes)?;
-        let ram = options.embedding_table_storage == Some(crate::engram::Storage::Ram);
         let engram_tokens = engram.iter().map(|(_, ranks)| {
             ranks.iter().flat_map(|rank| cores[*rank].execution.as_ref().unwrap().graphs.iter())
                 .filter(|graph| crate::execution::GraphKind::try_from(graph.kind.as_str())
@@ -819,46 +865,42 @@ impl NativeModel {
                 .map(NativeResources::pci_bus_id)
                 .collect::<Result<Vec<_>>>()?;
             agree.after_gpu_init(&pci_bus_ids)?;
-            let embedding_table_resident_scales = options.embedding_resident_scales(
-                has_scale_planes,
-                model.ranks.iter().any(|rank| rank.integrated),
-            );
-            let resident_bytes = engram
+            let engram_weight_bytes = engram
                 .iter()
                 .flat_map(|(index, _)| &index.tables)
-                .flat_map(|table| {
-                    std::iter::once((false, table.planes.weights))
-                        .chain(table.planes.scales.map(|plane| (true, plane)))
-                })
-                .filter(|(is_scale, _)| ram || (embedding_table_resident_scales && *is_scale))
-                .try_fold(0u64, |bytes, (_, plane)| {
+                .try_fold(0u64, |bytes, table| {
+                    bytes
+                        .checked_add(table.planes.weights.resident_bytes()? as u64)
+                        .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
+                })?;
+            let engram_scale_bytes = engram
+                .iter()
+                .flat_map(|(index, _)| &index.tables)
+                .filter_map(|table| table.planes.scales.as_ref())
+                .try_fold(0u64, |bytes, plane| {
                     bytes
                         .checked_add(plane.resident_bytes()? as u64)
                         .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))
                 })?;
-            let embedding_table_cache_bytes = options.embedding_cache_bytes(
+            let engram_prefetch_queue_bytes = engram.iter().try_fold(0u64, |total, (index, _)| {
+                total
+                    .checked_add(crate::engram::prefetch_queue_bytes(index)?)
+                    .ok_or_else(|| invalid("embedding prefetch queue exceeds the memory budget"))
+            })?;
+            let engram_plan = super::memory::plan_engram_host_memory(
                 !engram.is_empty(),
+                has_scale_planes,
+                engram_weight_bytes,
+                engram_scale_bytes,
+                staging_bytes,
+                engram_prefetch_queue_bytes,
                 model.ranks.iter().any(|rank| rank.integrated),
-            );
-            let embedding_table_prefetch = options.embedding_prefetch(embedding_table_cache_bytes);
-            let prefetch_queue_bytes = if embedding_table_prefetch {
-                engram.iter().try_fold(0u64, |total, (index, _)| {
-                    total
-                        .checked_add(crate::engram::prefetch_queue_bytes(index)?)
-                        .ok_or_else(|| {
-                            invalid("embedding prefetch queue exceeds the memory budget")
-                        })
-                })?
-            } else {
-                0
-            };
-            let embedding_host_bytes = resident_bytes
-                .checked_add(staging_bytes)
-                .and_then(|bytes| bytes.checked_add(embedding_table_cache_bytes))
-                .and_then(|bytes| bytes.checked_add(prefetch_queue_bytes))
-                .ok_or_else(|| {
-                    invalid("embedding tables, staging, and row cache exceed the memory budget")
-                })?;
+                options,
+            )?;
+            let embedding_table_resident_scales = engram_plan.resident_scales;
+            let embedding_table_cache_bytes = engram_plan.cache_bytes;
+            let embedding_table_prefetch = engram_plan.prefetch_enabled;
+            let embedding_host_bytes = engram_plan.total_bytes;
             let initial = match before_contexts {
                 Some(initial) => initial,
                 None => model
@@ -967,17 +1009,19 @@ impl NativeModel {
                 for (index, _) in &mut engram {
                     for table in &mut index.tables {
                         for plane in table.planes.iter_mut() {
-                            let target = match mapped_files.entry(plane.file) {
-                                std::collections::btree_map::Entry::Occupied(entry) => {
-                                    *entry.get()
-                                }
-                                std::collections::btree_map::Entry::Vacant(slot) => {
-                                    let next = direct_files.len();
-                                    direct_files.push(files.direct_file(plane.file)?);
-                                    *slot.insert(next)
-                                }
-                            };
-                            plane.file = target;
+                            for segment in &mut plane.segments {
+                                let target = match mapped_files.entry(segment.file) {
+                                    std::collections::btree_map::Entry::Occupied(entry) => {
+                                        *entry.get()
+                                    }
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        let next = direct_files.len();
+                                        direct_files.push(files.direct_file(segment.file)?);
+                                        *slot.insert(next)
+                                    }
+                                };
+                                segment.file = target;
+                            }
                         }
                     }
                 }
@@ -2063,7 +2107,8 @@ mod identity_tests {
                                     0,
                                     payload.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id,
                             }]
                         } else {
@@ -2228,5 +2273,114 @@ mod identity_tests {
             .unwrap_err()
             .to_string();
         assert!(cluster_err.contains("single-rank"), "{cluster_err}");
+    }
+
+    #[test]
+    fn roce_spec_detects_closed_ring_collectives_from_captured_graphs_at_same_abi() {
+        use super::super::format::{Allocation, Function, Graph};
+
+        let make_core = |symbols: &[&str], graph_funcs: &[usize]| Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 1],
+            allocations: vec![
+                Allocation {
+                    name: "host-0".into(),
+                    nbytes: 65536,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x1000_0000),
+                    memory: Memory::MappedHost,
+                    sizing: None,
+                },
+                Allocation {
+                    name: "device-0".into(),
+                    nbytes: 4096,
+                    alignment: 4096,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(0x2000_0000),
+                    memory: Memory::Device,
+                    sizing: None,
+                },
+            ],
+            modules: vec![],
+            functions: symbols
+                .iter()
+                .enumerate()
+                .map(|(id, sym)| Function {
+                    id,
+                    module: "m0".into(),
+                    symbol: (*sym).into(),
+                    parameter_sizes: vec![],
+                    attributes: vec![],
+                })
+                .collect(),
+            graphs: vec![Graph {
+                name: "decode_1".into(),
+                flags: 0,
+                resource: "g0".into(),
+                node_count: 1,
+                edge_count: 0,
+                functions: graph_funcs.to_vec(),
+                min_compute_sms: 0,
+                max_cluster_size: 0,
+            }],
+            reservations: vec![],
+            execution: None,
+            context: super::super::format::Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+        };
+        let wire = || protobuf::wire::RoceTransport {
+            proxy_abi: 14,
+            world: 4,
+            rank: 0,
+            region_address: 0x1000_0000,
+            region_bytes: 65536,
+            counters_address: 0x2000_0000,
+            counters_bytes: 4096,
+            slot_bytes: 4096,
+            pipe_bytes: 4096,
+            ctrl_offset: 4096,
+            varlen_bytes: 4096,
+        };
+
+        let ring2_core = make_core(
+            &["kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring2_cuteRoceRing2AllReduceLaunch_object_at__0"],
+            &[0],
+        );
+        assert!(roce_spec(wire(), &ring2_core).unwrap().requires_closed_ring_proxy);
+
+        let ring_sg_core = make_core(
+            &["kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring_scatter_gather_cute_RoceRingScatterGatherLaunch_object_at__0"],
+            &[0],
+        );
+        assert!(roce_spec(wire(), &ring_sg_core).unwrap().requires_closed_ring_proxy);
+
+        let mesh_core = make_core(
+            &[
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_oneshot_cute_RoceOneshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_twoshot_cute_RoceTwoshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_scatter_gather_cute_RoceScatterGatherLaunch_object_at__0",
+            ],
+            &[0, 1, 2],
+        );
+        assert!(!roce_spec(wire(), &mesh_core).unwrap().requires_closed_ring_proxy);
+
+        // An unreferenced closed-ring function not invoked by any captured graph does not trigger.
+        let unreferenced_core = make_core(
+            &[
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_oneshot_cute_RoceOneshotLaunch_object_at__0",
+                "kernel_cutlass_kernel_flashinferexperimentalb12xcommroce_ring2_cuteRoceRing2AllReduceLaunch_object_at__0",
+            ],
+            &[0],
+        );
+        assert!(!roce_spec(wire(), &unreferenced_core).unwrap().requires_closed_ring_proxy);
     }
 }
