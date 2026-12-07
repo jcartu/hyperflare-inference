@@ -3063,6 +3063,7 @@ mod tests {
     /// separate best-effort transfer network through the function behind PCIe domain 0002, on
     /// 10.77.2.0/24. The cage A function behind domain 0000 has no IPv4 address, so its only RoCEv2
     /// GID is IPv6 link-local. Both ports report the adapter's switch ID, as mlx5 does.
+    #[cfg(target_os = "linux")]
     fn spark_host(root: &Path, host: u8) {
         for (name, function, port, subnet) in [
             ("rocep1s0f0", "0000:01:00.0", "p0", None),
@@ -3098,10 +3099,12 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn names(endpoints: &[Endpoint]) -> Vec<&str> {
         endpoints.iter().map(|e| e.name.as_str()).collect()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_selection_keeps_rails_off_a_best_effort_port_that_planning_otherwise_uses() {
         let roots: Vec<_> = (0..4u8)
@@ -3205,6 +3208,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_selection_names_the_device_it_cannot_use_instead_of_dropping_it() {
         let root = scratch("selection-errors");
