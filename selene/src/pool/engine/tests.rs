@@ -1898,6 +1898,125 @@ pub(super) fn puts(events: &[PoolEvent]) -> Vec<(u64, String)> {
 }
 
 #[test]
+fn a_host_export_drains_while_a_pool_put_waits_for_its_source() {
+    use crate::pool::{Checksums, PutBytes, PutSource};
+    use std::sync::mpsc;
+
+    struct PausedPut {
+        source: Box<dyn PutBytes>,
+        entered: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+    impl PutBytes for PausedPut {
+        fn fill(&mut self, first: u64, pages: u32, row: bool, dst: &mut [u8]) -> Result<Checksums> {
+            self.entered.send(()).unwrap();
+            self.resume.recv().unwrap();
+            self.source.fill(first, pages, row, dst)
+        }
+    }
+
+    let mut rig = Rig::new();
+    rig.open();
+    let (entered, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let mut request = host_put(None);
+    request.key = key(192, 7);
+    let PutSource::Host(source) = request.source else {
+        unreachable!()
+    };
+    request.source = PutSource::Host(Box::new(PausedPut { source, entered, resume }));
+    rig.command(Command::Put { id: 1, request });
+    rig.send(accept(1, 0, record_len(3)));
+    rig.send(grant_put(1, window(0, 0, 0, 3, true, 2 * PAGE)));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Export and put IDs are independent. Neither operation owns the other's windows.
+    let In::ExportRequest(mut export) = export_request(1, 0) else { unreachable!() };
+    export.tier = wire::Tier::Dram as i32;
+    export.want_row = false;
+    rig.send(In::ExportRequest(export));
+    assert!(matches!(&rig.events()[..], [PoolEvent::Export(_)]));
+    let dropped = Arc::new(Mutex::new(false));
+    rig.command(Command::HostPinned {
+        export: ExportId(1),
+        pin: host::pin(false, dropped.clone()),
+    });
+    let mut out = rig.send(In::ExportFill(wire::ExportFill {
+        export_id: 1,
+        windows: vec![window(0, 0, 0, 1, false, 0), window(1, 0, 1, 1, false, PAGE)],
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pick!(out, ExportEnd).is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+        out.extend(rig.tick(Duration::ZERO));
+    }
+    let exported_before_release = *dropped.lock().unwrap();
+    out.extend(rig.command(Command::PutCancel(1)));
+    assert!(!rig.engine.quiet());
+    assert!(pick!(out, FenceAck).is_empty());
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rig.engine.quiet() {
+        assert!(Instant::now() < deadline, "host fills did not drain");
+        std::thread::sleep(Duration::from_millis(1));
+        out.extend(rig.tick(Duration::ZERO));
+    }
+    let fills = pick!(out, WindowFilled);
+    assert_eq!(fills.iter().map(|w| w.index).collect::<Vec<_>>(), [0, 1]);
+    assert_eq!(rig.regions.staging.bytes(0, 2 * PAGE).unwrap(), pattern(3, 2 * PAGE as usize));
+    assert_eq!(pick!(out, ExportEnd)[0].status, wire::ExportEndStatus::ExportComplete as i32);
+    let fences = pick!(out, FenceAck);
+    assert_eq!(fences.len(), 1);
+    assert_eq!(fences[0].subject, Some(wire::fence_ack::Subject::PutId(1)));
+    assert!(exported_before_release, "the peer restore waited for an unrelated put");
+}
+
+#[test]
+fn multi_rank_host_export_shares_the_put_filler_worker() {
+    use super::hostfill::{FillJob, FillOwner};
+    use crate::pool::Checksums;
+
+    let (mut engine, _shared, _link1, _now) = open_mp_packed_engine("mp-export-filler-routing");
+    assert!(engine.ranks.is_some());
+    assert!(engine.filler.is_none());
+    assert!(engine.export_filler.is_none());
+
+    assert!(engine.submit_fill(FillJob {
+        owner: FillOwner::Export(1),
+        window: 0,
+        work: Box::new(|| Ok(Checksums {
+            pages: Vec::new(),
+            row: None,
+        })),
+    }));
+    assert!(
+        engine.filler.is_some(),
+        "multi-rank export must reuse the shared host filler worker"
+    );
+    assert!(
+        engine.export_filler.is_none(),
+        "multi-rank export must not spawn a separate export_filler worker"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut done = Vec::new();
+    while done.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "multi-rank export fill did not complete"
+        );
+        done = engine.collect_fills();
+        if done.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].owner, FillOwner::Export(1));
+    assert_eq!(done[0].window, 0);
+    assert!(done[0].result.is_ok());
+}
+
+#[test]
 fn an_unlinked_put_keeps_its_refusal_reason() {
     let mut rig = Rig::new();
     rig.open();
