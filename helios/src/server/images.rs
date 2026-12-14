@@ -2266,6 +2266,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3817,6 +3818,7 @@ mod tests {
             logprob_token_ids: Vec::new(),
             prompt_logprobs: false,
             preserve_message_anchor: false,
+            continuation: None,
         };
         let mut text_gens = runtime
             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])
@@ -3975,6 +3977,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4510,6 +4513,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5191,6 +5195,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5625,6 +5630,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let app = router(state, &[], 4 * 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5952,6 +5958,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6128,6 +6135,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6525,6 +6533,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let app = router(state, &[], 1024 * 1024);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6766,6 +6775,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7011,6 +7021,7 @@ mod tests {
             shutdown_tx: watch::channel(false).0,
             admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             in_flight_wake: Mutex::new(None),
+            continuation_key: crate::server::ContinuationKey::from_bytes([0x5A; 32]),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

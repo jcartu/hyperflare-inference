@@ -202,6 +202,35 @@ pub(super) fn prepare_validated_inference_with_prefix(
     previous_prefix: Option<&crate::frontend::RenderedPrefix>,
     capture_prefix: bool,
 ) -> Result<PreparedInference> {
+    prepare_validated_inference_with_continuation(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        previous_prefix,
+        capture_prefix,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_validated_inference_with_continuation(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    capture_prefix: bool,
+    continuation: Option<super::continuation::ContinuationAnchor>,
+) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
     if let Some(top) = opts.prompt_logprobs {
@@ -277,6 +306,148 @@ pub(super) fn prepare_validated_inference_with_prefix(
             echo,
             None,
         )
+    } else if let Some(anchor) = continuation {
+        if opts.prompt_logprobs.is_some() {
+            return Err("prompt_logprobs cannot be combined with continuation_token".into());
+        }
+        if normalized.is_empty() {
+            if anchor.ended_at_eos() {
+                return Err(
+                    "continuation_token ended at EOS; supply delta messages for the next turn"
+                        .into(),
+                );
+            }
+            // Skip prefix tokenization completely and feed only the unconsumed terminal
+            // token from the continuation anchor so generation advances without duplication.
+            (
+                crate::frontend::RenderedPrompt {
+                    message_boundaries: Vec::new(),
+                    text: String::new(),
+                    token_ids: vec![anchor.last_token_id],
+                    image_sources: Vec::new(),
+                    image_checkpoint_hints: Vec::new(),
+                    ordinary: Vec::new(),
+                },
+                String::new(),
+                None,
+            )
+        } else {
+            if !anchor.ended_at_eos() {
+                return Err(
+                    "continuation_token did not end at EOS; resume with empty input before adding a new turn"
+                        .into(),
+                );
+            }
+            if normalized
+                .iter()
+                .any(|m| m.get("role").and_then(|v| v.as_str()) == Some("system"))
+            {
+                return Err(
+                    "continuation_token delta turns cannot redefine system instructions".into(),
+                );
+            }
+            // Render the delta messages after a minimal synthetic user+assistant turn so
+            // multi-turn chat templates (ChatML, Llama, DeepSeek, TMLv0) emit the exact
+            // inter-turn suffix without re-injecting BOS, default system prompt, or tool
+            // schemas.
+            let synth_prefix = vec![
+                serde_json::json!({"role": "user", "content": "a"}),
+                serde_json::json!({"role": "assistant", "content": "a"}),
+            ];
+            let mut prefix_opts = options.clone();
+            prefix_opts.insert("add_generation_prompt".into(), serde_json::Value::Bool(false));
+            prefix_opts.insert(
+                "continue_final_message".into(),
+                serde_json::Value::Bool(false),
+            );
+            let user_only_rendered = frontend.render_chat(&synth_prefix[..1], &prefix_opts)?;
+            let user_end = user_only_rendered.token_ids.len();
+            let prefix_rendered = frontend.render_chat(&synth_prefix, &prefix_opts)?;
+            let mut combined = synth_prefix;
+            combined.extend(normalized.iter().cloned());
+            let mut full_rendered = frontend.render_chat(&combined, &options)?;
+            if !full_rendered.image_sources.is_empty() {
+                return Err(
+                    "continuation_token does not support image inputs in delta turns".into(),
+                );
+            }
+            let common = prefix_rendered
+                .token_ids
+                .iter()
+                .zip(full_rendered.token_ids.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let tail_start = user_end.max(prefix_rendered.token_ids.len().saturating_sub(4));
+            let assistant_eos_pos = (tail_start < common)
+                .then(|| {
+                    prefix_rendered.token_ids[tail_start..common]
+                        .iter()
+                        .rposition(|&id| id == anchor.last_token_id)
+                        .map(|rel| tail_start + rel)
+                })
+                .flatten();
+            if common <= user_end
+                || full_rendered.token_ids.len() <= common
+                || (common < prefix_rendered.token_ids.len() && assistant_eos_pos.is_none())
+            {
+                return Err(
+                    "chat template is not prefix-additive across turns for continuation_token"
+                        .into(),
+                );
+            }
+            // Preserve inter-turn separator tokens that follow the synthetic assistant's EOS
+            // token inside the assistant tail (for example ChatML `\n` after `<|im_end|>`),
+            // never walking backward into the synthetic user turn.
+            let (slice_start, prepend_last) = if let Some(pos) = assistant_eos_pos {
+                (pos, false)
+            } else {
+                (common, true)
+            };
+            let mut delta_tokens = full_rendered.token_ids[slice_start..].to_vec();
+            if prepend_last {
+                delta_tokens.insert(0, anchor.last_token_id);
+            }
+            let prepend_shift = usize::from(prepend_last);
+            let delta_len = delta_tokens.len();
+            let mut message_boundaries: Vec<usize> = full_rendered
+                .message_boundaries
+                .into_iter()
+                .filter_map(|b| {
+                    let shifted = b.checked_sub(slice_start)?.checked_add(prepend_shift)?;
+                    (shifted > 0 && shifted < delta_len).then_some(shifted)
+                })
+                .collect();
+            message_boundaries.sort_unstable();
+            message_boundaries.dedup();
+            // Strip the synthetic prefix text and shift `ordinary` byte spans so
+            // `prepare_output` inspects only the delta assistant generation prompt.
+            let text_common = prefix_rendered
+                .text
+                .as_bytes()
+                .iter()
+                .zip(full_rendered.text.as_bytes().iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut strip_bytes = text_common;
+            while strip_bytes > 0 && !full_rendered.text.is_char_boundary(strip_bytes) {
+                strip_bytes -= 1;
+            }
+            let delta_text = full_rendered.text[strip_bytes..].to_owned();
+            let delta_ordinary = full_rendered
+                .ordinary
+                .into_iter()
+                .filter_map(|range| {
+                    (range.end > strip_bytes).then(|| {
+                        range.start.saturating_sub(strip_bytes)..(range.end - strip_bytes)
+                    })
+                })
+                .collect();
+            full_rendered.token_ids = delta_tokens;
+            full_rendered.message_boundaries = message_boundaries;
+            full_rendered.text = delta_text;
+            full_rendered.ordinary = delta_ordinary;
+            (full_rendered, String::new(), None)
+        }
     } else if capture_prefix || previous_prefix.is_some() {
         let (rendered, next_prefix, _) =
             frontend.render_chat_with_prefix(&normalized, &options, previous_prefix)?;
@@ -288,7 +459,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
     let mut output = if raw.is_some() {
         None
     } else {
-        Some(crate::model::prepare_output(
+        let mut prepared_output = crate::model::prepare_output(
             config,
             frontend,
             &rendered,
@@ -296,7 +467,11 @@ pub(super) fn prepare_validated_inference_with_prefix(
             &options,
             structured,
             compiler.delimiters(),
-        )?)
+        )?;
+        if continuation.is_some_and(|a| a.reasoning_open()) && normalized.is_empty() {
+            prepared_output.content.start = crate::output::tagged::OutputStart::Reasoning;
+        }
+        Some(prepared_output)
     };
     let active_tools: Vec<crate::grammar::strict::StrictToolSpec> =
         if request.tool_choice != ToolChoice::None && request.tools.iter().any(|t| t.strict) {
@@ -372,10 +547,21 @@ pub(super) fn prepare_validated_inference_with_prefix(
     let crate::model::PreparedInput {
         tokens,
         token_expansions,
-        data,
+        mut data,
         conditioning,
         conditioned_inputs,
     } = crate::model::prepare_image_inputs(config, frontend, processor, &rendered, images)?;
+    let continuation_spec = continuation.map(|a| a.into_spec());
+    if let Some(cont) = continuation_spec
+        && !data.positions.is_empty()
+    {
+        let offset = cont.key.consumed_tokens as i64;
+        for pos in &mut data.positions {
+            pos[0] = pos[0].saturating_add(offset);
+            pos[1] = pos[1].saturating_add(offset);
+            pos[2] = pos[2].saturating_add(offset);
+        }
+    }
     let mut expansions = token_expansions.iter().peekable();
     let mut additional = 0;
     for boundary in &mut message_boundaries {
@@ -401,6 +587,16 @@ pub(super) fn prepare_validated_inference_with_prefix(
     }
     let (mut sampling, clamped) =
         sampling_parameters_clamped(object, &config.sampling_defaults, &config.sampling_ranges)?;
+    if continuation_spec.is_some()
+        && (sampling.repetition_penalty != 1.0
+            || sampling.presence_penalty != 0.0
+            || sampling.frequency_penalty != 0.0)
+    {
+        return Err(
+            "continuation_token does not support non-neutral repetition, presence, or frequency penalties"
+                .into(),
+        );
+    }
     sampling.seed = sampling.seed.wrapping_add(index as u64);
     let core_parameters = config
         .contract
@@ -421,10 +617,14 @@ pub(super) fn prepare_validated_inference_with_prefix(
     {
         return Err("structured output cannot continue an existing assistant message".into());
     }
+    let total_prompt_tokens = continuation_spec
+        .map_or(0usize, |c| c.key.consumed_tokens as usize)
+        .checked_add(tokens.len())
+        .ok_or_else(|| Error::admission(AdmissionError::Context, "prompt exceeds model context"))?;
     // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
     let no_output = count_only || (raw.is_some() && opts.output_limit == Some(0));
     let mut max_new_tokens = if no_output {
-        if tokens.len() > config.limits.max_sequence_tokens {
+        if total_prompt_tokens > config.limits.max_sequence_tokens {
             return Err(Error::admission(
                 AdmissionError::Context,
                 "prompt exceeds model context",
@@ -435,7 +635,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
         output_limit(
             object,
             config.max_new_tokens,
-            tokens.len(),
+            total_prompt_tokens,
             config.limits.max_sequence_tokens,
         )?
     };
@@ -556,6 +756,7 @@ pub(super) fn prepare_validated_inference_with_prefix(
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
             preserve_message_anchor,
+            continuation: continuation_spec,
         },
         output,
         rendered_prompt: rendered.text,

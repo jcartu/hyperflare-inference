@@ -53,6 +53,8 @@ pub struct Prompt {
     /// Retain the last eligible interior message boundary as the conversation anchor
     /// under nonzero `checkpoint_extra_work_fraction`.
     pub preserve_message_anchor: bool,
+    /// Optional verified stateless continuation anchor for delta-only continuation requests.
+    pub continuation: Option<crate::scheduler::ContinuationSpec>,
 }
 
 #[derive(Clone)]
@@ -116,6 +118,7 @@ pub enum GenerationEvent {
         reason: &'static str,
         termination: crate::output::Termination,
         stop_sequence: Option<String>,
+        continuation: Option<crate::scheduler::ContinuationHandle>,
     },
     AdmissionRejected(Error),
     Error(Error),
@@ -659,8 +662,21 @@ impl Incoming {
     }
 
     fn spec(&self, speculative: bool) -> RequestSpec {
+        let boundary_offset = self
+            .prompt
+            .continuation
+            .map_or(0usize, |c| c.key.consumed_tokens as usize);
+        let message_boundaries = if boundary_offset == 0 {
+            self.prompt.message_boundaries.clone()
+        } else {
+            self.prompt
+                .message_boundaries
+                .iter()
+                .map(|b| b.saturating_add(boundary_offset))
+                .collect()
+        };
         RequestSpec {
-            message_boundaries: self.prompt.message_boundaries.clone(),
+            message_boundaries,
             prompt: self.prompt.tokens.clone(),
             conditioning: self.prompt.conditioning.clone(),
             max_new_tokens: self.prompt.max_new_tokens,
@@ -728,8 +744,7 @@ impl Incoming {
             reused_prompt_tokens: carried.reused_prompt_tokens.unwrap_or(0),
             reason: "stop",
             termination: crate::output::Termination::Cancelled,
-            stop_sequence: None,
-        });
+            stop_sequence: None, continuation: None });
     }
 
     fn notify_admission(&self, result: Result<()>) {
@@ -3559,6 +3574,7 @@ impl<'a> Worker<'a> {
                         prefill_spans: &incoming.prompt.data.spans,
                         conditioned_images: &incoming.prompt.conditioned_inputs,
                         core_parameters: &incoming.prompt.core_parameters,
+                        continuation: incoming.prompt.continuation,
                         pool_lookup: incoming.pool_lookup.as_ref(),
                         queued_plan: incoming.pool_plan.as_ref(),
                         plan_refreshed,
@@ -3575,6 +3591,7 @@ impl<'a> Worker<'a> {
                     &mut self.scheduler,
                     spec,
                     &incoming.prompt.core_parameters,
+                    incoming.prompt.continuation,
                     checkpoint_accounting,
                     migrate,
                 )
@@ -4091,8 +4108,7 @@ impl<'a> Worker<'a> {
                 stop_sequence: request
                     .text_stops
                     .as_ref()
-                    .and_then(|s| s.matched().map(str::to_owned)),
-            });
+                    .and_then(|s| s.matched().map(str::to_owned)), continuation: None });
         };
         let mut stopped = Vec::new();
         let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
@@ -4208,8 +4224,7 @@ impl<'a> Worker<'a> {
                                         stop_sequence: request
                                             .text_stops
                                             .as_ref()
-                                            .and_then(|s| s.matched().map(str::to_owned)),
-                                    });
+                                            .and_then(|s| s.matched().map(str::to_owned)), continuation: None });
                                     stopped.push(token.request);
                                 } else {
                                     if budget_after > 0 {
@@ -4511,8 +4526,7 @@ impl<'a> Worker<'a> {
                             stop_sequence: request
                                 .text_stops
                                 .as_ref()
-                                .and_then(|s| s.matched().map(str::to_owned)),
-                        });
+                                .and_then(|s| s.matched().map(str::to_owned)), continuation: None });
                     stopped.push(token.request);
                 } else if speculative_grammar && !is_open {
                     let grammar_stopped = request
@@ -4730,9 +4744,11 @@ impl<'a> Worker<'a> {
             self.park_grammar_transition(slot, &park)?;
         }
         for transition in guard_transitions {
-            let mut tokens =
-                self.scheduler.request(transition.handle)?.tokens()[..transition.exact_len]
-                    .to_vec();
+            let live = self.scheduler.request(transition.handle)?;
+            let local_len = transition
+                .exact_len
+                .saturating_sub(live.token_offset() as usize);
+            let mut tokens = live.tokens()[..local_len].to_vec();
             let one_shot_mask = match transition.action {
                 GuardAction::Inject(token) => {
                     tokens.push(token);
@@ -4788,7 +4804,8 @@ impl<'a> Worker<'a> {
                         self.scheduler.finish(handle)?;
                         self.clear_active_slot(slot);
                     } else {
-                        let tokens = live.tokens()[..park.exact_len].to_vec();
+                        let local_len = park.exact_len.saturating_sub(live.token_offset() as usize);
+                        let tokens = live.tokens()[..local_len].to_vec();
                         self.park_with_tokens(
                             slot,
                             tokens,
@@ -4962,6 +4979,83 @@ impl<'a> Worker<'a> {
                                 .last_token
                                 .is_some_and(|token| self.config.eos_token_ids.contains(&token));
                         let reason = if user_stop || eos { "stop" } else { "length" };
+                        if user_stop {
+                            request
+                                .incoming
+                                .emit_finished(GenerationEvent::Finished {
+                                    prompt_tokens: request
+                                        .carried
+                                        .prompt_tokens
+                                        .unwrap_or(prompt_tokens),
+                                    generated_tokens: request.carried.generated_tokens + generated,
+                                    reused_prompt_tokens: request
+                                        .carried
+                                        .reused_prompt_tokens
+                                        .unwrap_or(reused),
+                                    reason,
+                                    stop_sequence: request
+                                        .text_stops
+                                        .as_ref()
+                                        .and_then(|s| s.matched().map(str::to_owned)),
+                                    termination: crate::output::Termination::UserStop,
+                                    continuation: None,
+                                });
+                            let handle = request.request;
+                            self.scheduler.cancel(handle)?;
+                            self.clear_active_slot(slot);
+                            progress = true;
+                            continue;
+                        }
+                        let handle = request.request;
+                        let last_token = request.last_token;
+                        let multimodal_or_non_1d = !request
+                            .incoming
+                            .prompt
+                            .conditioned_inputs
+                            .is_empty()
+                            || !request.incoming.prompt.conditioning.is_empty()
+                            || (!request.incoming.prompt.data.positions.is_empty() && {
+                                let base = request
+                                    .incoming
+                                    .prompt
+                                    .continuation
+                                    .map_or(0i64, |c| c.key.consumed_tokens as i64);
+                                request
+                                    .incoming
+                                    .prompt
+                                    .data
+                                    .positions
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(i, p)| *p != [base.saturating_add(i as i64); 3])
+                            });
+                        let live_consumed = self.scheduler.request(handle)?.consumed_tokens;
+                        let live_prefix = self.scheduler.request(handle)?.prefix();
+                        let published_cp = self.scheduler.finish(handle)?;
+                        let continuation = if multimodal_or_non_1d {
+                            None
+                        } else {
+                            published_cp
+                                .or(live_prefix)
+                                .and_then(|id| self.scheduler.cache().checkpoint(id).ok())
+                                .filter(|cp| cp.prefix().consumed_tokens == live_consumed)
+                                .and_then(|cp| {
+                                    last_token.map(|last_token_id| {
+                                        crate::scheduler::ContinuationHandle {
+                                            prefix_key: cp.prefix(),
+                                            bucket_digest: cp.bucket(),
+                                            consumed_tokens: cp.prefix().consumed_tokens,
+                                            last_token_id,
+                                            flags: if eos {
+                                                super::continuation::CONTINUATION_FLAG_ENDED_AT_EOS
+                                            } else {
+                                                0
+                                            },
+                                        }
+                                    })
+                                })
+                        };
+                        let request = self.active[slot].as_mut().unwrap();
                         request
                             .incoming
                             .emit_finished(GenerationEvent::Finished {
@@ -4979,21 +5073,16 @@ impl<'a> Worker<'a> {
                                     .text_stops
                                     .as_ref()
                                     .and_then(|s| s.matched().map(str::to_owned)),
-                                termination: if user_stop {
-                                    crate::output::Termination::UserStop
-                                } else if reason == "stop" {
+                                termination: if reason == "stop" {
                                     crate::output::Termination::Eos
                                 } else {
                                     crate::output::Termination::OutputLimit
                                 },
+                                continuation,
                             });
-                        if user_stop {
-                            let handle = request.request;
-                            self.scheduler.cancel(handle)?;
-                            self.clear_active_slot(slot);
-                            progress = true;
-                            continue;
-                        }
+                        self.clear_active_slot(slot);
+                        progress = true;
+                        continue;
                     }
                     let handle = request.request;
                     self.scheduler.finish(handle)?;
@@ -5039,8 +5128,11 @@ impl<'a> Worker<'a> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
         let mut tokens = live.tokens().to_vec();
+        let local_prompt_tokens = live
+            .prompt_tokens
+            .saturating_sub(live.token_offset() as usize);
         if !appended.is_empty() {
-            trim_incomplete_utf8_tail(&self.frontend, &mut tokens, live.prompt_tokens);
+            trim_incomplete_utf8_tail(&self.frontend, &mut tokens, local_prompt_tokens);
         }
         tokens.extend_from_slice(appended);
         let generated = live.generated_tokens;
@@ -5050,7 +5142,8 @@ impl<'a> Worker<'a> {
     fn park_grammar_transition(&mut self, slot: usize, park: &GrammarPark) -> Result<()> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
-        let tokens = live.tokens()[..park.exact_len].to_vec();
+        let local_len = park.exact_len.saturating_sub(live.token_offset() as usize);
+        let tokens = live.tokens()[..local_len].to_vec();
         self.park_with_tokens(
             slot,
             tokens,
@@ -5103,11 +5196,17 @@ impl<'a> Worker<'a> {
         let checkpoint_accounting = live.checkpoint_accounting();
         let live_last_output_ns = live.accounting().last_output_ns;
         let preempted = live.preempted();
-        if publish_terminal {
-            self.scheduler.finish(handle)?;
+        let live_consumed = live.consumed_tokens;
+        let published_cp = if publish_terminal {
+            self.scheduler.finish(handle)?
         } else {
             self.scheduler.cancel(handle)?;
-        }
+            None
+        };
+        let published_cont = published_cp
+            .and_then(|id| self.scheduler.cache().checkpoint(id).ok())
+            .filter(|cp| cp.prefix().consumed_tokens == live_consumed)
+            .map(|cp| (cp.prefix(), cp.bucket()));
         let mut active = self.clear_active_slot(slot).unwrap();
         let last_output_ns = live_last_output_ns
             .into_iter()
@@ -5117,9 +5216,32 @@ impl<'a> Worker<'a> {
             active.reasoning = None;
         }
         let mut incoming = active.incoming;
-        crate::model::prompt_metadata(&mut incoming.prompt.data)
-            .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
-        incoming.prompt.tokens = tokens;
+        if let (Some(cont), Some((key, bucket))) = (incoming.prompt.continuation, published_cont)
+            && let Some(last_token_id) = active.last_token
+            && tokens.len()
+                == (live_consumed as usize).saturating_sub(cont.key.consumed_tokens as usize) + 1
+            && tokens.last().copied() == Some(last_token_id)
+        {
+            incoming.prompt.continuation = Some(crate::scheduler::ContinuationSpec {
+                key,
+                bucket_digest: bucket,
+                last_token_id,
+            });
+            incoming.prompt.tokens = vec![last_token_id];
+            incoming.prompt.message_boundaries.clear();
+            let mut data = crate::model::PromptData::default();
+            if self.config.contract.frontend.position_dimensions == 3 {
+                data.positions = vec![[live_consumed as i64; 3]];
+            }
+            if self.config.contract.frontend.image_tokens.is_some() {
+                data.vision_token_indices = vec![-1];
+            }
+            incoming.prompt.data = data;
+        } else {
+            crate::model::prompt_metadata(&mut incoming.prompt.data)
+                .extend_text(incoming.prompt.tokens.len(), tokens.len())?;
+            incoming.prompt.tokens = tokens;
+        }
         incoming.prompt.max_new_tokens = remaining;
         if let Some(mode) = grammar_reasoning_mode {
             incoming.grammar_reasoning_mode = Some(mode);
@@ -5927,6 +6049,10 @@ impl<'a> Worker<'a> {
             let Some(active) = self.active[slot].as_mut() else {
                 continue;
             };
+            if active.incoming.prompt.continuation.is_some() {
+                active.incoming.clear_pool_lookup();
+                continue;
+            }
             let Some(ticket) = active.incoming.pool_lookup.as_ref() else {
                 continue;
             };
@@ -6176,7 +6302,10 @@ fn begin_pool_lookup(
                 if scheduler.refresh_admission_plan_in_place(plan).is_err() {
                     return false;
                 }
-                plan.resident_tokens() < plan.history().token_count()
+                let target_tokens = plan
+                    .continuation()
+                    .map_or(plan.history().token_count(), |c| c.key.consumed_tokens);
+                plan.resident_tokens() < target_tokens
             };
             if needs_lookup {
                 issue_pool_lookup(incoming, store);
@@ -6206,16 +6335,20 @@ fn begin_pool_lookup(
             return false;
         }
     } else {
-        let Ok(plan) = scheduler.plan_admission_with_core_parameters(
+        let Ok(plan) = scheduler.plan_admission_with_continuation(
             &incoming.spec(false),
             &incoming.prompt.core_parameters,
+            incoming.prompt.continuation,
         ) else {
             return false;
         };
         incoming.pool_plan = Some(plan);
     }
-    if incoming.pool_plan.as_ref().unwrap().resident_tokens() < incoming.prompt.tokens.len() as u64
-    {
+    let plan_ref = incoming.pool_plan.as_ref().unwrap();
+    let target_tokens = plan_ref
+        .continuation()
+        .map_or(incoming.prompt.tokens.len() as u64, |c| c.key.consumed_tokens);
+    if plan_ref.resident_tokens() < target_tokens {
         issue_pool_lookup(incoming, store);
     }
     true
@@ -6314,10 +6447,11 @@ fn admit_with_checkpoint_accounting<'m>(
     scheduler: &mut RequestScheduler,
     spec: RequestSpec,
     core_parameters: &crate::model::CoreParameters,
+    continuation: Option<crate::scheduler::ContinuationSpec>,
     accounting: Option<crate::scheduler::CheckpointAccounting>,
     migrate: Option<KvMigrateFn<'_, 'm>>,
 ) -> Result<RequestHandle> {
-    let plan = scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?;
+    let plan = scheduler.plan_admission_with_continuation(&spec, core_parameters, continuation)?;
     Ok(admit_planned_with_device_tiering(scheduler, spec, plan, None, accounting, migrate)?.handle)
 }
 
@@ -6388,6 +6522,7 @@ struct HostAdmissionProbe<'a> {
     prefill_spans: &'a [std::ops::Range<usize>],
     conditioned_images: &'a [crate::frontend::images::PreparedImageInput],
     core_parameters: &'a crate::model::CoreParameters,
+    continuation: Option<crate::scheduler::ContinuationSpec>,
     pool_lookup: Option<&'a flare_selene::pool::LookupTicket>,
     queued_plan: Option<&'a crate::scheduler::AdmissionPlan>,
     plan_refreshed: bool,
@@ -6412,6 +6547,7 @@ fn admit_with_host_store<'m>(
         prefill_spans,
         conditioned_images,
         core_parameters,
+        continuation,
         pool_lookup,
         queued_plan,
         plan_refreshed,
@@ -6424,14 +6560,17 @@ fn admit_with_host_store<'m>(
             scheduler.refresh_admission_plan_in_place(&mut plan)?;
             plan
         }
-        (None, _) => scheduler.plan_admission_with_core_parameters(&spec, core_parameters)?,
+        (None, _) => scheduler.plan_admission_with_continuation(&spec, core_parameters, continuation)?,
     };
     let reused = (plan.resident_tokens() != 0)
         .then(|| plan.history().key_at(plan.resident_tokens()))
         .flatten();
     let result = (|| {
         use crate::offload::LookupOutcome;
-        if plan.resident_tokens() == plan.history().token_count() {
+        let continuation_ready = plan
+            .continuation()
+            .is_some_and(|c| plan.resident_tokens() == c.key.consumed_tokens);
+        if plan.resident_tokens() == plan.history().token_count() || continuation_ready {
             return Ok(HostAdmission::Admitted(
                 admit_planned_with_device_tiering(
                     scheduler,
@@ -6449,12 +6588,37 @@ fn admit_with_host_store<'m>(
         let mut outcome = LookupOutcome::NoMatch;
         let mut before = u64::MAX;
         let mut cost_samples = Vec::new();
-        let selected = loop {
-            let Some(hit) =
-                store.lookup_for(pool_lookup, plan.history(), plan.resident_tokens(), before)
-            else {
-                break None;
-            };
+        let selected = if let Some(cont) = plan.continuation() {
+            let mut found = None;
+            let mut cursor = cont.key.consumed_tokens.saturating_add(1);
+            while let Some(hit) = store.lookup_for(pool_lookup, plan.history(), 0, cursor) {
+                if hit.key == cont.key {
+                    let source = row_restore_source(&hit);
+                    let transfer_seconds = if hit.pages == 0 {
+                        hit.estimated_seconds
+                            .max(row_restore_latency.estimate_seconds(source))
+                    } else {
+                        hit.estimated_seconds
+                    };
+                    // Continuation requests carry only delta tokens; use a finite restore-wait
+                    // budget so RestoreWait::defer produces a valid bounded retry window.
+                    let wait_budget_prefill_saved = (transfer_seconds + 5.0) * 2.0;
+                    found = Some((hit, source, transfer_seconds, wait_budget_prefill_saved));
+                    break;
+                }
+                if hit.consumed_tokens <= cont.key.consumed_tokens {
+                    break;
+                }
+                cursor = hit.consumed_tokens;
+            }
+            found
+        } else {
+            loop {
+                let Some(hit) =
+                    store.lookup_for(pool_lookup, plan.history(), plan.resident_tokens(), before)
+                else {
+                    break None;
+                };
             let missing_tokens = hit.consumed_tokens.saturating_sub(plan.resident_tokens());
             let prefill_saved_seconds = estimated_prefill_saved_seconds(
                 scheduler,
@@ -6509,6 +6673,7 @@ fn admit_with_host_store<'m>(
             }
             outcome = LookupOutcome::CostRejected;
             before = hit.consumed_tokens;
+            }
         };
         let record_cost_samples = |samples: &[(u64, f64, f64)]| {
             for &(missing, transfer, saved) in samples {
@@ -6568,6 +6733,10 @@ fn admit_with_host_store<'m>(
         ) {
             Ok(admitted) => admitted,
             Err(Error::Admission(AdmissionError::Capacity(failure))) => {
+                // Continuation requests cannot fall back to cold prefill; wait for capacity.
+                if continuation.is_some() {
+                    return Err(Error::Admission(AdmissionError::Capacity(failure)));
+                }
                 // Resource holders may release snapshot backing without another admission.
                 // Bound that wait by the same restore advantage used for fetch gating.
                 if scheduler.resources_in_flight()
@@ -6580,6 +6749,7 @@ fn admit_with_host_store<'m>(
                     scheduler,
                     spec,
                     core_parameters,
+                    continuation,
                     accounting.clone(),
                     migrate.as_deref_mut(),
                 )?;
@@ -6611,12 +6781,19 @@ fn admit_with_host_store<'m>(
                 row_restore_latency.finish(&key, false);
             }
             // No event follows a rejected fetch; this request is the ticket's only
-            // waiter, so retire it and admit the request again without the store.
+            // waiter, so retire it cleanly.
             scheduler.finish_inbound(key, false)?;
+            if continuation.is_some()
+                && store.inbound_in_flight() > 0
+                && restore_wait.defer(transfer_seconds, prefill_saved_seconds)
+            {
+                return Ok(HostAdmission::DeferredStoreInbound);
+            }
             return admit_with_checkpoint_accounting(
                 scheduler,
                 spec,
                 core_parameters,
+                continuation,
                 Some(admitted_accounting),
                 migrate,
             )
@@ -6996,7 +7173,8 @@ mod tests {
                 grammar_reasoning: None,
                 tml_guard: None,
                 preserve_message_anchor: false,
-            },
+            continuation: None,
+        },
             events,
             admission: Mutex::new(Some(admission)),
             first_token: std::cell::Cell::new(Some(first_token)),
@@ -7649,8 +7827,7 @@ mod tests {
             reused_prompt_tokens: 0,
             reason: "stop",
             stop_sequence: None,
-            termination: crate::output::Termination::Eos,
-        };
+            termination: crate::output::Termination::Eos, continuation: None };
 
         // Event-budget overflow during token emission or terminal `Finished`
         // emission must record `failed` (never `completed` or `cancelled`) for

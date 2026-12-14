@@ -177,6 +177,7 @@ pub(crate) struct Encoder {
     completed_items: usize,
     incomplete_item: Option<usize>,
     previous_response_id: Option<String>,
+    continuation_token: Option<String>,
 }
 impl Encoder {
     pub fn new(
@@ -241,10 +242,14 @@ impl Encoder {
             completed_items: 0,
             incomplete_item: None,
             previous_response_id: None,
+            continuation_token: None,
         }
     }
     pub fn set_previous_response_id(&mut self, previous_response_id: Option<String>) {
         self.previous_response_id = previous_response_id;
+    }
+    pub fn set_continuation_token(&mut self, continuation_token: Option<String>) {
+        self.continuation_token = continuation_token;
     }
     pub fn assistant_message(&self) -> Option<crate::server::inference::Message> {
         use crate::server::inference::{Message, Part, Role};
@@ -815,7 +820,7 @@ impl Encoder {
         };
         self.stop = stop;
         if matches!(self.protocol, Protocol::Chat | Protocol::Completions) {
-            frames.push(self.chunk(
+            let mut chunk = self.chunk(
                 index,
                 if self.protocol == Protocol::Chat {
                     json!({})
@@ -823,7 +828,13 @@ impl Encoder {
                     json!("")
                 },
                 json!(reason),
-            ));
+            );
+            if self.protocol == Protocol::Chat
+                && let Some(ref token) = self.continuation_token
+            {
+                chunk.data["continuation_token"] = json!(token);
+            }
+            frames.push(chunk);
         }
         if self.reasons.iter().all(Option::is_some) {
             match self.protocol {
@@ -832,6 +843,11 @@ impl Encoder {
                         let mut frame = self.chunk(0, Value::Null, Value::Null);
                         frame.data["choices"] = json!([]);
                         frame.data["usage"] = self.usage_value();
+                        if self.protocol == Protocol::Chat
+                            && let Some(ref token) = self.continuation_token
+                        {
+                            frame.data["continuation_token"] = json!(token);
+                        }
                         frames.push(frame);
                     }
                     frames.push(Frame {
@@ -949,6 +965,9 @@ impl Encoder {
                     response["choices"][0]["logprobs"] = crate::server::logprobs::chat(&self.logprob_entries[0]);
                 }
                 if self.prompt_format.is_some() { response["prompt_logprobs"] = json!(self.prompt_values[0]); }
+                if let Some(ref token) = self.continuation_token {
+                    response["continuation_token"] = json!(token);
+                }
                 response
             }
             Protocol::Completions => {
@@ -985,7 +1004,13 @@ impl Encoder {
                     .text_format
                     .clone()
                     .unwrap_or_else(|| json!({"type": "text"}));
-                json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}})
+                let mut response = json!({"id":self.id,"object":"response","created_at":self.created,"model":self.model,"status":if !complete{"in_progress"}else if incomplete{"incomplete"}else{"completed"},"error":null,"incomplete_details":if incomplete{json!({"reason":"max_output_tokens"})}else{Value::Null},"output":(0..self.outputs[0].blocks.len()).map(|i|self.item(i,complete)).collect::<Vec<_>>(),"usage":if complete{self.usage_value()}else{Value::Null},"store":false,"previous_response_id":self.previous_response_id,"metadata":self.metadata,"parallel_tool_calls":self.parallel_tool_calls,"tool_choice":tool_choice,"tools":self.responses_tools,"text":{"format":text_format}});
+                if complete
+                    && let Some(ref token) = self.continuation_token
+                {
+                    response["continuation_token"] = json!(token);
+                }
+                response
             }
         }
     }

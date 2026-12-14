@@ -358,6 +358,35 @@ pub(super) async fn start_generation(
                     .map(|tokens| super::inference::ThinkingBudget::Required(u64::from(tokens))));
         }
         let (model, grammar) = prepare_state.text_runtime().map_err(PreparationError::Failure)?;
+        let continuation_anchor = if let Some(raw_token) = decoded.continuation_token.as_deref() {
+            if is_websocket {
+                return Err(PreparationError::Failure(inference::unsupported(
+                    "continuation_token is not supported over WebSocket GET /v1/responses",
+                )));
+            }
+            if protocol == Protocol::Responses && !decoded.generate {
+                return Err(PreparationError::Http(
+                    StatusCode::BAD_REQUEST,
+                    "continuation_token cannot be combined with generate=false".into(),
+                ));
+            }
+            let resolved_params = model
+                .config()
+                .contract
+                .resolve_core_parameters(&decoded.request.options.core_parameters)
+                .map_err(preparation_error)?;
+            let params_hash = super::continuation::core_params_hash(&resolved_params);
+            let anchor = super::continuation::decode_and_verify(
+                raw_token,
+                &prepare_state.continuation_key,
+                &model.config().identity,
+                params_hash,
+            )
+            .map_err(preparation_error)?;
+            Some(anchor)
+        } else {
+            None
+        };
         let tool_grammars = decoded
             .request
             .tools
@@ -410,7 +439,7 @@ pub(super) async fn start_generation(
         let mut prepared = Vec::with_capacity(size);
         for index in 0..size {
             prepared.push(
-                request::prepare_validated_inference_with_prefix(
+                request::prepare_validated_inference_with_continuation(
                     &prepare_state.frontend,
                     prepare_state.images.as_deref(),
                     grammar,
@@ -425,6 +454,7 @@ pub(super) async fn start_generation(
                         None
                     },
                     capture_prefix && index == 0,
+                    continuation_anchor,
                 )
                 .map_err(preparation_error)?,
             );
@@ -467,8 +497,15 @@ pub(super) async fn start_generation(
         }
     };
     if count {
-        return StartGenerationResult::Count(prepared[0].prompt.tokens.len());
+        let total = prepared[0]
+            .prompt
+            .continuation
+            .map_or(0usize, |c| c.key.consumed_tokens as usize)
+            + prepared[0].prompt.tokens.len();
+        return StartGenerationResult::Count(total);
     }
+    let continuation_core_params_hash =
+        super::continuation::core_params_hash(&prepared[0].prompt.core_parameters);
     let captured_prefix = prepared
         .first_mut()
         .and_then(|p| p.prefix.take())
@@ -477,7 +514,11 @@ pub(super) async fn start_generation(
         .iter()
         .step_by(decoded.request.choices)
         .map(|p| PromptUsage {
-            tokens: p.prompt.tokens.len(),
+            tokens: p
+                .prompt
+                .continuation
+                .map_or(0usize, |c| c.key.consumed_tokens as usize)
+                + p.prompt.tokens.len(),
             image_tokens: p
                 .prompt
                 .conditioned_inputs
@@ -627,6 +668,7 @@ pub(super) async fn start_generation(
     encoder.set_strict_validators(strict_validators);
     encoder.set_continuous_usage(continuous_usage);
     let streaming = decoded.stream;
+    let continuation_core_identity = model.config().identity;
     let stream_state = state.clone();
     let stream_id = id.clone();
     let delivery = async_stream::stream! {
@@ -843,9 +885,29 @@ pub(super) async fn start_generation(
                     reused_prompt_tokens,
                     termination,
                     stop_sequence,
+                    continuation,
                     ..
                 } => {
                     reused_total += reused_prompt_tokens;
+                    if matches!(protocol, Protocol::Responses | Protocol::Chat)
+                        && size == 1
+                        && !encoder.tool_limit_reached
+                        && let Some(mut handle) = continuation
+                    {
+                        if termination == crate::output::Termination::Eos {
+                            handle.flags |= super::continuation::CONTINUATION_FLAG_ENDED_AT_EOS;
+                        } else if decoders[index].reasoning_open() {
+                            handle.flags |= super::continuation::CONTINUATION_FLAG_REASONING_OPEN;
+                        }
+                        if let Ok(tok) = super::continuation::encode_token(
+                            &state.continuation_key,
+                            &continuation_core_identity,
+                            continuation_core_params_hash,
+                            handle,
+                        ) {
+                            encoder.set_continuation_token(Some(tok));
+                        }
+                    }
                     let result = decoders[index]
                         .finish(if encoder.tool_limit_reached { crate::output::Termination::Cancelled } else { termination })
                         .and_then(|events| encoder.apply(index, events))
