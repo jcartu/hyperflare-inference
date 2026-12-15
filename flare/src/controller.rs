@@ -2942,6 +2942,7 @@ impl Worker {
         };
         loaded.server_config_mut().bind = self.settings.runtime.bind()?;
         loaded.server_config_mut().api_key = self.settings.api_key.clone();
+        loaded.server_config_mut().continuation_key_file = self.settings.continuation_key_file.clone();
         phase.finish("Tokenizer loaded");
         loaded
             .server_config_mut()

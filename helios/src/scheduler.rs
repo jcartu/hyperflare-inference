@@ -197,7 +197,6 @@ pub struct SchedulerStats {
 pub struct ContinuationSpec {
     pub key: PrefixKey,
     pub bucket_digest: [u8; 16],
-    pub last_token_id: u32,
 }
 
 /// Checkpoint descriptor emitted upon turn completion for HMAC continuation signing.
@@ -302,7 +301,6 @@ pub struct LiveRequest {
     history: PrefixHistory,
     tokens: Vec<u32>,
     token_offset: u64,
-    continuation_last_token: Option<u32>,
     prefix: Option<CheckpointId>,
     prefix_tokens: u64,
     admission_reused_tokens: u64,
@@ -470,22 +468,10 @@ impl LiveRequest {
         self.token_offset
     }
 
-    /// Look up the token at logical `position`, supporting delta-only continuation requests.
+    /// Tokens before a continuation anchor are not stored in the live request.
     pub fn token_at(&self, position: u64) -> Option<u32> {
-        if position >= self.token_offset {
-            let local = usize::try_from(position - self.token_offset).ok()?;
-            if let Some(&token) = self.tokens.get(local) {
-                return Some(token);
-            }
-            if local == 0 && self.tokens.is_empty() {
-                return self.continuation_last_token;
-            }
-            return None;
-        }
-        if position + 1 == self.token_offset {
-            return self.continuation_last_token;
-        }
-        None
+        let index = usize::try_from(position.checked_sub(self.token_offset)?).ok()?;
+        self.tokens.get(index).copied()
     }
     pub fn pages(&self) -> impl Iterator<Item = PageId> + '_ {
         self.shared_pages.iter().chain(&self.private_pages).copied()
@@ -828,6 +814,17 @@ impl AdmissionPlan {
     pub fn continuation(&self) -> Option<ContinuationSpec> {
         self.continuation
     }
+}
+
+/// Resource counts shared by the read-only migration decision and admission.
+struct AdmissionResources {
+    slot: usize,
+    total_prompt_tokens: usize,
+    consumed: u64,
+    reserved_count: usize,
+    needed_pages: usize,
+    creating: bool,
+    pinned: Option<CheckpointId>,
 }
 
 /// A host record chain the worker chose to restore above the plan's GPU hit.
@@ -1724,6 +1721,79 @@ impl RequestScheduler {
             }
         }
     }
+    fn admission_resources(
+        &self,
+        spec: &RequestSpec,
+        plan: &AdmissionPlan,
+        inbound: Option<&InboundRequest>,
+    ) -> Result<AdmissionResources> {
+        if !self.text_enabled {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Feature,
+                "text generation is not enabled on this scheduler",
+            ));
+        }
+        let lookup = &plan.lookup;
+        let page_tokens = self.capabilities.page_tokens as u64;
+        if let Some(inbound) = inbound {
+            let consumed = inbound.consumed_tokens;
+            if inbound.key.consumed_tokens != consumed
+                || consumed <= lookup.consumed_tokens
+                || plan.continuation.is_some_and(|cont| inbound.key != cont.key)
+                || plan.history.key_at(consumed) != Some(inbound.key)
+                || inbound.pages as u64
+                    != consumed / page_tokens - lookup.consumed_tokens / page_tokens
+            {
+                return Err(
+                    "inbound checkpoint does not extend the admission plan's prefix history".into(),
+                );
+            }
+        }
+        if let Some(cont) = plan.continuation {
+            // Planning does not pin the anchor. Its checkpoint may have retired since lookup.
+            let matched_gpu = lookup.checkpoint.is_some()
+                && self.cache.ready_by_prefix(&cont.key) == lookup.checkpoint;
+            if !matched_gpu && inbound.is_none() {
+                return Err(crate::Error::admission(
+                    crate::AdmissionError::ContinuationEvicted,
+                    "continuation checkpoint has been evicted from all cache tiers",
+                ));
+            }
+        }
+        let slot = self.free_slot()?;
+        let consumed = inbound.map_or(lookup.consumed_tokens, |i| i.consumed_tokens);
+        // Planning bounds the full history, including the anchor, by max_sequence_tokens.
+        let total_prompt_tokens = plan.history.token_count() as usize;
+        let reserved_count = self.admission_pages(
+            total_prompt_tokens,
+            spec.max_new_tokens,
+            spec.growable_output,
+            consumed,
+        );
+        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
+            return Err(crate::Error::admission(
+                crate::AdmissionError::Context,
+                "request needs more KV pages than this server holds",
+            ));
+        }
+        let new_ticket = inbound.filter(|i| !self.tickets.contains_key(&i.key));
+        // The request pins its own prefix; a new ticket pins the ancestor instead.
+        let pinned = if inbound.is_none() || new_ticket.is_some() {
+            lookup.checkpoint
+        } else {
+            None
+        };
+        Ok(AdmissionResources {
+            slot,
+            total_prompt_tokens,
+            consumed,
+            reserved_count,
+            needed_pages: reserved_count + new_ticket.map_or(0, |i| i.pages),
+            creating: new_ticket.is_some(),
+            pinned,
+        })
+    }
+
     /// Read-only feasibility check matching `admit_planned_with_checkpoint_accounting` so
     /// inter-tier KV migration never mutates device VRAM for an admission that will fail
     /// validation or capacity checks.
@@ -1733,60 +1803,35 @@ impl RequestScheduler {
         plan: &AdmissionPlan,
         inbound: Option<&InboundRequest>,
     ) -> bool {
-        let page_tokens = self.capabilities.page_tokens as u64;
-        if let Some(inbound) = inbound {
-            let consumed = inbound.consumed_tokens;
-            if inbound.key.consumed_tokens != consumed
-                || consumed <= plan.lookup.consumed_tokens
-                || plan.history.key_at(consumed) != Some(inbound.key)
-                || inbound.pages as u64
-                    != consumed / page_tokens - plan.lookup.consumed_tokens / page_tokens
-            {
-                return false;
-            }
-        }
-        if self.free_slot().is_err() {
-            return false;
-        }
-        let consumed = inbound.map_or(plan.lookup.consumed_tokens, |i| i.consumed_tokens);
-        let creating = inbound.is_some_and(|i| !self.tickets.contains_key(&i.key));
-        let reserved_count = self.admission_pages(
-            spec.prompt.len(),
-            spec.max_new_tokens,
-            spec.growable_output,
-            consumed,
-        );
-        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
-            return false;
-        }
+        self.feasible_admission_pages(spec, plan, inbound).is_some()
+    }
+
+    fn feasible_admission_pages(
+        &self,
+        spec: &RequestSpec,
+        plan: &AdmissionPlan,
+        inbound: Option<&InboundRequest>,
+    ) -> Option<usize> {
+        let AdmissionResources { needed_pages, creating, pinned, .. } =
+            self.admission_resources(spec, plan, inbound).ok()?;
         if spec.growable_output && self.has_starved_request() {
-            return false;
+            return None;
         }
-        let (ticket_pages, ticket_snapshots) = match inbound {
-            Some(inbound) if creating => (inbound.pages, 1),
-            _ => (0, 0),
-        };
-        let needed_pages = reserved_count + ticket_pages;
-        let snapshot_ok = ticket_snapshots == 0 || self.available_snapshot(needed_pages).is_some();
-        if self.free_pages.len() >= needed_pages && snapshot_ok {
-            return true;
+        if self.free_pages.len() >= needed_pages
+            && (!creating || self.available_snapshot(needed_pages).is_some())
+        {
+            return Some(needed_pages);
         }
+        let ticket_snapshots = usize::from(creating);
         if self.pending_resources(needed_pages, ticket_snapshots) {
-            return false;
+            return None;
         }
-        let pinned = if inbound.is_none() || creating {
-            plan.lookup.checkpoint
-        } else {
-            None
-        };
         let reclaimable = match pinned {
-            Some(id) => match self.cache.reclaimable_if_pinned(id) {
-                Ok(rec) => rec,
-                Err(_) => return false,
-            },
+            Some(id) => self.cache.reclaimable_if_pinned(id).ok()?,
             None => self.cache.reclaimable_unpinned(),
         };
         self.projected_fits_after(&reclaimable, needed_pages, ticket_snapshots)
+            .then_some(needed_pages)
     }
     /// Computes a validated admission plan's device VRAM page demand without re-hashing
     /// `PrefixHistory` or mutating scheduler state.
@@ -1803,25 +1848,10 @@ impl RequestScheduler {
         if self.device_pages >= self.limits.pages
             || self.active_request_count() != 0
             || !self.submissions.is_empty()
-            || !self.can_admit_planned(spec, plan, inbound)
         {
             return None;
         }
-        let consumed = inbound.map_or(plan.lookup.consumed_tokens, |i| i.consumed_tokens);
-        let creating = inbound.is_some_and(|i| !self.tickets.contains_key(&i.key));
-        let inbound_pages = if creating {
-            inbound.map_or(0, |i| i.pages)
-        } else {
-            0
-        };
-        let tail_pages = self
-            .admission_pages(
-                spec.prompt.len(),
-                spec.max_new_tokens,
-                spec.growable_output,
-                consumed,
-            )
-            .saturating_add(inbound_pages);
+        let tail_pages = self.feasible_admission_pages(spec, plan, inbound)?;
         let promotable_host_pages = if !spec.prompt_logprobs
             && spec.max_new_tokens >= MIN_PROMOTE_DECODE_TOKENS
         {
@@ -2539,36 +2569,31 @@ impl RequestScheduler {
             ));
         }
         self.free_slot()?;
-        let (history, lookup) = if let Some(cont) = continuation {
-            let mut history = PrefixHistory::from_continuation_with_core_parameters(
+        let parameter_values = parameters.iter().map(|parameter| {
+            let name = parameter.name.as_str();
+            (name, core_parameters[name])
+        });
+        let mut history = if let Some(cont) = continuation {
+            PrefixHistory::from_continuation_with_core_parameters(
                 self.identity,
-                self.capabilities
-                    .core_parameters
-                    .iter()
-                    .map(|p| (p.name.as_str(), core_parameters.get(&p.name).copied().unwrap_or(p.default_value))),
+                parameter_values,
                 cont.key,
                 cont.bucket_digest,
-            )?;
-            history.append(&spec.prompt, &spec.conditioning)?;
-            let lookup = self.cache.lookup_exact(cont.key)?;
-            (history, lookup)
+            )?
         } else {
-            let parameter_values = parameters.iter().map(|parameter| {
-                (
-                    parameter.name.as_str(),
-                    core_parameters[parameter.name.as_str()],
-                )
-            });
-            let mut history = PrefixHistory::with_core_parameters(self.identity, parameter_values);
-            history.append(&spec.prompt, &spec.conditioning)?;
-            if spec.prompt_logprobs && self.scored_prefill_catalog.is_empty() {
+            PrefixHistory::with_core_parameters(self.identity, parameter_values)
+        };
+        history.append(&spec.prompt, &spec.conditioning)?;
+        let lookup = if let Some(cont) = continuation {
+            self.cache.lookup_exact(cont.key)?
+        } else if spec.prompt_logprobs {
+            if self.scored_prefill_catalog.is_empty() {
                 return Err(crate::Error::admission(crate::AdmissionError::Invalid,
                     "prompt logprobs are not available in this model core"));
             }
-            let lookup = if spec.prompt_logprobs {
-                Lookup::default()
-            } else { self.cache.lookup(&history)? };
-            (history, lookup)
+            Lookup::default()
+        } else {
+            self.cache.lookup(&history)?
         };
         Ok(AdmissionPlan {
             history,
@@ -2629,93 +2654,28 @@ impl RequestScheduler {
         inbound: Option<InboundRequest>,
         accounting: Option<CheckpointAccounting>,
     ) -> Result<Admitted> {
-        if !self.text_enabled {
-            return Err(crate::Error::admission(
-                crate::AdmissionError::Feature,
-                "text generation is not enabled on this scheduler",
-            ));
-        }
+        let AdmissionResources {
+            slot,
+            total_prompt_tokens,
+            consumed,
+            reserved_count,
+            needed_pages,
+            creating,
+            pinned,
+        } = self.admission_resources(&spec, &plan, inbound.as_ref())?;
         let AdmissionPlan {
             history,
             lookup,
             core_parameters,
             continuation,
         } = plan;
-        if let Some(cont) = continuation {
-            let matched_gpu = lookup.checkpoint.is_some()
-                && lookup.consumed_tokens == cont.key.consumed_tokens;
-            let matched_inbound = inbound
-                .as_ref()
-                .is_some_and(|inb| inb.key == cont.key && inb.consumed_tokens == cont.key.consumed_tokens);
-            if !matched_gpu && !matched_inbound {
-                return Err(crate::Error::admission(
-                    crate::AdmissionError::ContinuationEvicted,
-                    "continuation checkpoint has been evicted from all cache tiers",
-                ));
-            }
-        }
-        let token_offset = continuation.map_or(0u64, |c| c.key.consumed_tokens);
-        let total_prompt_tokens = usize::try_from(token_offset)
-            .ok()
-            .and_then(|off| off.checked_add(spec.prompt.len()))
-            .ok_or_else(|| {
-                crate::Error::admission(
-                    crate::AdmissionError::Invalid,
-                    "continuation prompt length overflow",
-                )
-            })?;
+        let token_offset = continuation.map_or(0, |c| c.key.consumed_tokens);
         // Lookups count once per admitted request, not per attempt of a waiting one.
         let (hit, reused) = (lookup.checkpoint.is_some(), lookup.consumed_tokens);
-        let page_tokens = self.capabilities.page_tokens as u64;
-        if let Some(inbound) = &inbound {
-            let consumed = inbound.consumed_tokens;
-            if inbound.key.consumed_tokens != consumed
-                || consumed <= lookup.consumed_tokens
-                || history.key_at(consumed) != Some(inbound.key)
-                || inbound.pages as u64
-                    != consumed / page_tokens - lookup.consumed_tokens / page_tokens
-            {
-                return Err(
-                    "inbound checkpoint does not extend the admission plan's prefix history".into(),
-                );
-            }
-        }
-        let slot = self.free_slot()?;
-        let consumed = inbound
-            .as_ref()
-            .map_or(lookup.consumed_tokens, |inbound| inbound.consumed_tokens);
-        let creating = inbound
-            .as_ref()
-            .is_some_and(|inbound| !self.tickets.contains_key(&inbound.key));
-        // The request pins its own prefix; a new ticket pins the ancestor instead.
-        let pinned = if inbound.is_none() || creating {
-            lookup.checkpoint
-        } else {
-            None
-        };
         if let Some(id) = pinned {
             self.cache.pin(id)?;
         }
         let execution_limit = self.execution_limit(total_prompt_tokens, spec.max_new_tokens);
-        let reserved_count = self.admission_pages(
-            total_prompt_tokens,
-            spec.max_new_tokens,
-            spec.growable_output,
-            consumed,
-        );
-        if reserved_count + (consumed / page_tokens) as usize > self.limits.pages as usize {
-            if let Some(id) = pinned {
-                self.cache.unpin(id)?;
-            }
-            return Err(crate::Error::admission(
-                crate::AdmissionError::Context,
-                "request needs more KV pages than this server holds",
-            ));
-        }
-        let (ticket_pages, ticket_snapshots) = match &inbound {
-            Some(inbound) if creating => (inbound.pages, 1),
-            _ => (0, 0),
-        };
         let execution_rows = self.execution_rows();
         let starving = spec.growable_output && self.has_starved_request();
         if let Err(error) = if starving {
@@ -2724,12 +2684,12 @@ impl RequestScheduler {
                 "running requests are waiting for KV pages",
             ))
         } else {
-            self.ensure_resources(reserved_count + ticket_pages, ticket_snapshots)
+            self.ensure_resources(needed_pages, usize::from(creating))
         } {
             if let Some(id) = pinned {
                 self.cache.unpin(id)?;
                 // A short prefix can pin more shared KV storage than it saves.
-                // When no other work can release storage, try a cold reservation.
+                // Only a full prompt can be replayed without the pinned checkpoint.
                 if inbound.is_none()
                     && continuation.is_none()
                     && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
@@ -2750,9 +2710,7 @@ impl RequestScheduler {
         let mut ticket = None;
         if let Some(inbound) = &inbound {
             if creating {
-                let snapshot = self
-                    .reserve_snapshot(reserved_count + ticket_pages)
-                    .unwrap();
+                let snapshot = self.reserve_snapshot(needed_pages).unwrap();
                 let pages: Vec<_> = (0..inbound.pages)
                     .map(|_| self.pop_free_page().unwrap())
                     .collect();
@@ -2844,7 +2802,6 @@ impl RequestScheduler {
             history,
             tokens: spec.prompt,
             token_offset,
-            continuation_last_token: continuation.map(|c| c.last_token_id),
             prefix,
             prefix_tokens: consumed,
             admission_reused_tokens: consumed,

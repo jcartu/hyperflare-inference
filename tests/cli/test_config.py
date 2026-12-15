@@ -349,6 +349,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
         ("server", "host"): '"127.0.0.1"',
         ("server", "port"): "9001",
         ("server", "api_key"): '"secret"',
+        ("server", "continuation_key_file"): '"/etc/flare/continuation.key"',
         ("server", "advertise"): "false",
         ("server", "thinking_token_budget"): "1024",
         ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
@@ -388,6 +389,7 @@ def test_python_config_schema_matches_rust_configuration(tmp_path):
             lines.append(f"{field} = {sample_values[(section, field)]}")
         lines.append("")
     loaded = load(tmp_path, "\n".join(lines))
+    assert loaded.get("server.continuation_key_file") == Setting("/etc/flare/continuation.key", "[server]")
     assert loaded.get("memory.pool_vram") == Setting("12G", "[memory]")
     assert loaded.get("memory.pool_ram") == Setting("-16G", "[memory]")
     assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")

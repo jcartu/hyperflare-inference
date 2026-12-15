@@ -67,6 +67,9 @@ impl Configuration {
                         run.port = port.get();
                     }
                 }
+                if run.continuation_key_file.is_none() {
+                    run.continuation_key_file = self.server.continuation_key_file.clone();
+                }
                 if self.server.advertise == Some(false) {
                     run.no_advertise = true;
                 }
@@ -476,6 +479,7 @@ mod tests {
 host = "::1"
 port = 9001
 api_key = "configured-secret"
+continuation_key_file = "shared.key"
 thinking_token_budget = 1536
 [memory]
 reserve = "2G"
@@ -513,6 +517,7 @@ namespace = "publisher"
         );
         assert_eq!(run.bind_address().to_string(), "[::1]:9001");
         assert_eq!(config.api_key(None).unwrap(), "configured-secret");
+        assert_eq!(run.continuation_key_file.as_deref(), Some("shared.key"));
         assert_eq!(config.thinking_token_budget(), Some(1536));
         assert_eq!(run.memory_limit, Some(MemoryLimit::Reserve(2 << 30)));
         assert_eq!(run.max_concurrency.unwrap().get(), 4);
@@ -545,6 +550,8 @@ namespace = "publisher"
                 "127.0.0.1",
                 "--port",
                 "8000",
+                "--continuation-key-file",
+                "override.key",
                 "--memory-limit",
                 "0.8",
                 "--max-concurrency",
@@ -561,6 +568,7 @@ namespace = "publisher"
             &["recipe"],
         );
         assert_eq!(run.bind_address().to_string(), "127.0.0.1:8000");
+        assert_eq!(run.continuation_key_file.as_deref(), Some("override.key"));
         assert_eq!(run.memory_limit, Some(MemoryLimit::Fraction(0.8)));
         assert_eq!(run.max_concurrency.unwrap().get(), 2);
         assert_eq!(run.prefix_cache_memory, Some(0));
@@ -585,6 +593,7 @@ namespace = "publisher"
         assert!(run.prefix_cache_disk_limit.is_none());
         assert_eq!(run.bind_address().to_string(), "127.0.0.1:8000");
         assert_eq!(config.api_key(None).unwrap(), "");
+        assert!(run.continuation_key_file.is_none());
         assert_eq!(config.thinking_token_budget(), None);
     }
 
@@ -661,6 +670,7 @@ namespace = "publisher"
             "[server]\nport=0",
             "[server]\nport=65536",
             "[server]\napi_key=7",
+            "[server]\ncontinuation_key_file=7",
             "[server]\nthinking_token_budget=0",
             "[server]\nthinking_token_budget=-1",
             "[server]\nthinking_token_budget=4294967296",

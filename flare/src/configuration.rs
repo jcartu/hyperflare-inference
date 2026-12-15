@@ -33,6 +33,7 @@ pub struct Server {
     pub host: Option<IpAddr>,
     pub port: Option<std::num::NonZeroU16>,
     pub api_key: Option<String>,
+    pub continuation_key_file: Option<String>,
     /// Whether a non-loopback HTTP endpoint is advertised over mDNS. Unset, `flare run`
     /// advertises and the desktop application does not.
     pub advertise: Option<bool>,

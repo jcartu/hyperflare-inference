@@ -427,6 +427,9 @@ def main():
             "execution::threaded::tests::coordinate_step_aborts_before_commit_when_peer_exits_after_acks_or_during_local_validate",
             "server::runtime::phase_tests::unread_responses_finish_and_release_model_resources_but_retain_admission_capacity",
             "server::runtime::phase_tests::unread_response_keeps_its_budget_through_a_reasoning_continuation",
+            "server::runtime::phase_tests::continuation_park_3d_positions_boundaries_and_multimodal_suppression",
+            "server::runtime::phase_tests::continuation_park_readmits_only_unmodified_history_from_the_terminal_checkpoint",
+            "server::runtime::phase_tests::continuation_restore_failures_are_retryable_and_release_waiters",
             "server::runtime::phase_tests::response_lifecycle_tests::terminal_stream_frames_retain_http_admission_after_native_retirement",
         ]
         def run_aux(test):
@@ -718,6 +721,27 @@ def main():
                  ".is_some_and(|step| step.kind == GraphKind::Prefill && !sub.blocks_following)",
                  ".is_some_and(|_step| !sub.blocks_following)",
                  "prefill tail must require empty queue behind in-flight Decode"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/scheduler.rs", "scheduler::tests::continuation_admission_", [
+                ("missing continuation anchor treated as a cold prompt",
+                 "if !matched_gpu && inbound.is_none() {", "if false {",
+                 "evicted continuation must not trigger page migration"),
+                ("continuation reservation retries without its anchor",
+                 "&& continuation.is_none()", "&& true",
+                 "delta-only admission must not retry cold"),
+                ("double reservation of restored continuation pages",
+                 "spec.growable_output,\n            consumed,",
+                 "spec.growable_output,\n            0,",
+                 "continuation demand must charge each complete anchor page once"),
+            ])
+            check_mutations(cargo, ROOT / "helios/src/server/runtime.rs",
+                            "server::runtime::phase_tests::continuation_park_", [
+                ("logical prompt length used as the local park boundary",
+                 ".map(|total| total.saturating_sub(incoming.prompt.token_offset()))", "",
+                 "grammar rollback must readmit the delta"),
+                ("rewritten continuation reuses a checkpoint with stale tokens",
+                 "if history == ParkHistory::Exact", "if history != ParkHistory::Rollback",
+                 "rewritten suffix must retain its original anchor"),
             ])
             check_mutations(cargo, ROOT / "helios/src/scheduler/policy.rs", TEST, [
                 ("paused_for_park scheduling bypass",
