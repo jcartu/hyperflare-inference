@@ -168,6 +168,7 @@ const MIN_STAGING_BYTES: usize = 16 << 20;
 const BLOCK: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
 struct IoPlan {
     chunk_bytes: usize,
     scratch_chunk_bytes: usize,
@@ -176,6 +177,7 @@ struct IoPlan {
     per_rank_budget: usize,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub(super) struct DeviceLoadPlan {
     chunks: Vec<Chunk>,
     plan: IoPlan,
