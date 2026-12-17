@@ -164,6 +164,13 @@ impl PromptEncoder {
     pub fn renders_tool_errors(self) -> bool {
         matches!(self, Self::TmlV0)
     }
+
+    /// Whether the encoder natively withholds `defer_loading` tools from the
+    /// initial prompt and renders mid-conversation system `tools` arrays when
+    /// referenced by `tool_reference` or `tool_addition` blocks.
+    pub fn renders_deferred_tools(self) -> bool {
+        matches!(self, Self::DeepseekV41)
+    }
 }
 
 impl From<PromptEncoder> for i32 {
@@ -2821,6 +2828,14 @@ impl IncrementalDecoder<'_> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_frontend_for_encoder(
+    encoder: PromptEncoder,
+    template: Option<&str>,
+) -> Frontend {
+    tests::build_prefix_test_frontend(encoder, template, TemplateEncoding::Text, &[])
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3654,7 +3669,7 @@ mod tests {
         );
     }
 
-    fn build_prefix_test_frontend(
+    pub(super) fn build_prefix_test_frontend(
         encoder: PromptEncoder,
         template: Option<&str>,
         encoding: TemplateEncoding,
@@ -4254,5 +4269,103 @@ mod tests {
         assert_eq!(seg_p1.message_boundaries, seg_s1.message_boundaries);
         assert_eq!(seg_p2.token_ids, seg_s2.token_ids);
         assert_eq!(seg_p2.message_boundaries, seg_s2.message_boundaries);
+    }
+
+    #[test]
+    fn deepseek_v41_deferred_tool_loading_omits_initial_schema_and_injects_on_system_turn() {
+        assert!(PromptEncoder::DeepseekV41.renders_deferred_tools());
+        assert!(!PromptEncoder::DeepseekV4.renders_deferred_tools());
+        assert!(!PromptEncoder::Jinja.renders_deferred_tools());
+
+        let frontend = build_prefix_test_frontend(
+            PromptEncoder::DeepseekV41,
+            None,
+            TemplateEncoding::Text,
+            &[],
+        );
+        let search_tool = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "tool_search",
+                "description": "Search available tools",
+                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+            }
+        });
+        let deferred_tool_def = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "fetch_weather",
+                "description": "Fetch detailed meteorological observations for a requested city.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "secret_deferred_param_xyz": {
+                            "type": "string",
+                            "description": "Unique schema payload that should not be rendered upfront when deferred."
+                        }
+                    },
+                    "required": ["secret_deferred_param_xyz"]
+                }
+            }
+        });
+        let mut deferred_decl = deferred_tool_def.clone();
+        deferred_decl["defer_loading"] = serde_json::json!(true);
+
+        let msgs_turn1 = vec![
+            serde_json::json!({"role": "system", "content": "Be helpful."}),
+            serde_json::json!({"role": "user", "content": "Check weather."}),
+        ];
+        let mut opts_eager = Map::new();
+        opts_eager.insert("add_generation_prompt".into(), serde_json::json!(true));
+        opts_eager.insert(
+            "tools".into(),
+            serde_json::json!([search_tool.clone(), deferred_tool_def.clone()]),
+        );
+        let mut opts_deferred = Map::new();
+        opts_deferred.insert("add_generation_prompt".into(), serde_json::json!(true));
+        opts_deferred.insert(
+            "tools".into(),
+            serde_json::json!([search_tool, deferred_decl]),
+        );
+
+        let eager_prompt = frontend.render_chat(&msgs_turn1, &opts_eager).unwrap();
+        let deferred_prompt = frontend.render_chat(&msgs_turn1, &opts_deferred).unwrap();
+        assert!(eager_prompt.text.contains("secret_deferred_param_xyz"));
+        assert!(!deferred_prompt.text.contains("secret_deferred_param_xyz"));
+        assert!(deferred_prompt.text.contains("tool_search"));
+        assert!(
+            deferred_prompt.token_ids.len() < eager_prompt.token_ids.len(),
+            "deferred prompt ({}) should use fewer tokens than eager prompt ({})",
+            deferred_prompt.token_ids.len(),
+            eager_prompt.token_ids.len()
+        );
+
+        // Once the mid-conversation system message attaches the deferred tool, its schema appears.
+        let msgs_turn2 = vec![
+            serde_json::json!({"role": "system", "content": "Be helpful."}),
+            serde_json::json!({"role": "user", "content": "Check weather."}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "tool_search", "arguments": "{\"query\":\"weather\"}"}
+                }]
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "Tool loaded: fetch_weather"
+            }),
+            serde_json::json!({
+                "role": "system",
+                "content": "",
+                "tools": [deferred_tool_def]
+            }),
+        ];
+        let turn2_prompt = frontend.render_chat(&msgs_turn2, &opts_deferred).unwrap();
+        assert!(turn2_prompt.text.contains("secret_deferred_param_xyz"));
+        assert!(turn2_prompt.text.contains("fetch_weather"));
     }
 }

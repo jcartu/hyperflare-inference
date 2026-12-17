@@ -232,41 +232,55 @@ fn conversation(
         "required" => ToolChoice::Required,
         _ => return Err(invalid("unsupported tool_choice")),
     };
+    let allow_deferred = frontend.prompt_encoder.renders_deferred_tools();
+    let parse_tool_definition = |tool: &Json, allow_defer: bool| -> Result<ToolDefinition> {
+        let function = tool.get("function").unwrap_or(tool);
+        let defer_loading = function
+            .get("defer_loading")
+            .or_else(|| tool.get("defer_loading"))
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_bool()
+                    .ok_or_else(|| invalid("tool defer_loading must be a boolean"))
+            })
+            .transpose()?
+            .unwrap_or(false);
+        Ok(ToolDefinition {
+            name: function["name"]
+                .as_str()
+                .ok_or_else(|| invalid("tool requires a name"))?
+                .to_owned(),
+            description: function
+                .get("description")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| invalid("tool description must be text"))
+                })
+                .transpose()?,
+            parameters: function
+                .get("parameters")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}})),
+            defer_loading: allow_defer && defer_loading,
+            strict: function
+                .get("strict")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or_else(|| invalid("tool strict must be a boolean"))
+                })
+                .transpose()?,
+        })
+    };
     let mut tools = Vec::new();
     if let Some(value) = options.get("tools").filter(|v| !v.is_null()) {
         for tool in value
             .as_array()
             .ok_or_else(|| invalid("tools must be an array"))?
         {
-            let function = tool.get("function").unwrap_or(tool);
-            tools.push(ToolDefinition {
-                name: function["name"]
-                    .as_str()
-                    .ok_or_else(|| invalid("tool requires a name"))?
-                    .to_owned(),
-                description: function
-                    .get("description")
-                    .filter(|v| !v.is_null())
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| invalid("tool description must be text"))
-                    })
-                    .transpose()?,
-                parameters: function
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({"type":"object","properties":{}})),
-                defer_loading: false,
-                strict: function
-                    .get("strict")
-                    .filter(|v| !v.is_null())
-                    .map(|v| {
-                        v.as_bool()
-                            .ok_or_else(|| invalid("tool strict must be a boolean"))
-                    })
-                    .transpose()?,
-            });
+            tools.push(parse_tool_definition(tool, allow_deferred)?);
         }
     }
     if tool_choice == ToolChoice::Required && tools.is_empty() {
@@ -306,11 +320,29 @@ fn conversation(
             return Err(invalid("images require user or tool messages"));
         }
         converted.push(match role {
-            "system" | "developer" => InputMessage::System {
-                content: prompt,
-                image_sources,
-                tools: None,
-            },
+            "system" | "developer" => {
+                let system_tools = if allow_deferred {
+                    message
+                        .get("tools")
+                        .filter(|v| !v.is_null())
+                        .map(|value| {
+                            value
+                                .as_array()
+                                .ok_or_else(|| invalid("system tools must be an array"))?
+                                .iter()
+                                .map(|tool| parse_tool_definition(tool, false))
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .transpose()?
+                } else {
+                    None
+                };
+                InputMessage::System {
+                    content: prompt,
+                    image_sources,
+                    tools: system_tools,
+                }
+            }
             "user" => InputMessage::User {
                 content: prompt,
                 image_sources,

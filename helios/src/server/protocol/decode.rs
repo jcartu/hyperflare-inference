@@ -226,6 +226,48 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>> {
         })
         .collect()
 }
+fn messages_tool_reference_name(part: &Value, primary_key: &str, fallback_key: &str) -> Result<String> {
+    let raw = part
+        .get(primary_key)
+        .filter(|v| !v.is_null())
+        .or_else(|| part.get(fallback_key).filter(|v| !v.is_null()))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("tool_reference requires nonempty {primary_key}"))?;
+    Ok(raw.to_owned())
+}
+
+fn messages_tool_addition(block: &Value) -> Result<Part> {
+    let tool = &block["tool"];
+    if !tool.is_object() || field(tool, "type")? != "tool_reference" {
+        return Err("tool_addition requires tool of type tool_reference".into());
+    }
+    Ok(Part::ToolAddition(messages_tool_reference_name(
+        tool,
+        "name",
+        "tool_name",
+    )?))
+}
+
+fn messages_tool_result_parts(value: &Value) -> Result<Vec<Part>> {
+    let Some(parts) = value.as_array() else {
+        return plain_parts(value, Protocol::Messages);
+    };
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        match field(part, "type")? {
+            "tool_reference" => out.push(Part::ToolReference(messages_tool_reference_name(
+                part,
+                "tool_name",
+                "name",
+            )?)),
+            _ => out.extend(plain_parts(&json!([part]), Protocol::Messages)?),
+        }
+    }
+    Ok(out)
+}
+
 fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<Vec<Message>> {
     let mut messages = vec![];
     if present(body, "system") {
@@ -259,9 +301,10 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
                     "tool_result" => vec![Part::ToolResult {
                         id: Some(field(block, "tool_use_id")?.into()),
                         name: None,
-                        content: plain_parts(&block["content"], Protocol::Messages)?,
+                        content: messages_tool_result_parts(&block["content"])?,
                         is_error: flag(block, "is_error", false)?,
                     }],
+                    "tool_addition" => vec![messages_tool_addition(block)?],
                     _ => plain_parts(&json!([block]), Protocol::Messages)?,
                 });
                 if role == Role::User
@@ -279,10 +322,17 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
             parts = plain_parts(&v["content"], Protocol::Messages)?;
         }
         if role == Role::System {
-            if parts.iter().any(|part| !matches!(part, Part::Text(_))) {
-                return Err("system messages require text content".into());
+            if parts
+                .iter()
+                .any(|part| !matches!(part, Part::Text(_) | Part::ToolAddition(_)))
+            {
+                return Err("system messages require text or tool_addition content".into());
             }
-            parts.retain(|part| matches!(part, Part::Text(text) if !text.is_empty()));
+            parts.retain(|part| match part {
+                Part::Text(text) => !text.is_empty(),
+                Part::ToolAddition(_) => true,
+                _ => false,
+            });
             if parts.is_empty() {
                 continue;
             }
@@ -434,6 +484,8 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
     } else {
         v
     };
+    let defer_loading =
+        protocol == Protocol::Messages && flag(definition, "defer_loading", false)?;
     let strict = flag(definition, "strict", false)?;
     if strict && custom {
         return Err(unsupported(
@@ -486,6 +538,7 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
         parameters,
         raw_parameters: None,
         declared_parameters: custom || declared.is_some(),
+        defer_loading,
         strict,
         custom,
         grammar,

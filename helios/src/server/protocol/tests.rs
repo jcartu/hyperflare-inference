@@ -27,6 +27,7 @@ fn tools() -> Vec<inference::Tool> {
         strict: false,
         custom: false,
         grammar: None,
+        defer_loading: false,
     }]
 }
 fn encoder(protocol: Protocol) -> Encoder {
@@ -2508,6 +2509,7 @@ fn strict_function_tools_decode_and_gate_streaming_and_buffered_output_across_pr
                 strict: true,
                 custom: false,
                 grammar: None,
+                defer_loading: false,
             }];
             let mut enc = Encoder::new(
                 protocol,
@@ -2894,6 +2896,7 @@ fn strict_tool_wires_reach_encoder_only_after_parser_completion() {
                 strict: true,
                 custom: false,
                 grammar: None,
+                defer_loading: false,
             }];
             let mut encoder = Encoder::new(
                 Protocol::Chat,
@@ -3248,6 +3251,7 @@ fn unclosed_tagged_tool_calls_at_eos_match_protocol_and_control_semantics() {
                     strict: false,
                     custom: false,
                     grammar: None,
+                    defer_loading: false,
                 }],
                 ToolChoice::Auto,
                 false,
@@ -3579,6 +3583,7 @@ fn synthesized_tool_call_ids_stay_bounded_across_protocols_modes_and_restarts() 
             strict: true,
             custom: false,
             grammar: None,
+            defer_loading: false,
         }];
         let mut enc = Encoder::new(
             protocol,
@@ -5036,4 +5041,381 @@ fn chat_multi_choice_decode_encoding_per_choice_tool_limit_and_streaming_headers
     assert_eq!(resp["usage"]["prompt_tokens"], 20);
     assert_eq!(resp["usage"]["completion_tokens"], 10);
     assert_eq!(resp["usage"]["prompt_tokens_details"]["cached_tokens"], 5);
+}
+
+#[test]
+fn messages_deferred_tool_loading_decode_validation_and_template_rendering() {
+    let body = json!({
+        "model": "test",
+        "max_tokens": 32,
+        "system": [
+            {"type": "text", "text": "You are helpful."}
+        ],
+        "tools": [
+            {
+                "name": "tool_search",
+                "description": "Search available tools",
+                "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}}
+            },
+            {
+                "name": "fetch_weather",
+                "description": "Fetch weather by city",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+                "defer_loading": true
+            },
+            {
+                "name": "get_stock",
+                "description": "Fetch stock quote",
+                "input_schema": {"type": "object", "properties": {"ticker": {"type": "string"}}},
+                "defer_loading": true
+            }
+        ],
+        "messages": [
+            {
+                "role": "system",
+                "content": [
+                    {"type": "tool_addition", "tool": {"type": "tool_reference", "tool_name": "get_stock"}}
+                ]
+            },
+            {"role": "user", "content": "Weather in Tokyo?"},
+            {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "tool_search",
+                    "input": {"query": "weather"}
+                }]
+            },
+            {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_1",
+                    "content": [
+                        {"type": "text", "text": "Loaded matching tool."},
+                        {"type": "tool_reference", "tool_name": "fetch_weather"}
+                    ]
+                }]
+            }
+        ]
+    });
+    let req = request(Protocol::Messages, body);
+    assert_eq!(req.tools.len(), 3);
+    assert!(!req.tools[0].defer_loading);
+    assert!(req.tools[1].defer_loading);
+    assert!(req.tools[2].defer_loading);
+    let Input::Conversation(messages) = &req.input else {
+        panic!("expected conversation messages input");
+    };
+    assert!(messages[1].parts.iter().any(|p| matches!(p, Part::ToolAddition(name) if name == "get_stock")));
+    assert!(messages.iter().any(|m| {
+        m.parts.iter().any(|p| match p {
+            Part::ToolResult { content, .. } => content
+                .iter()
+                .any(|inner| matches!(inner, Part::ToolReference(name) if name == "fetch_weather")),
+            _ => false,
+        })
+    }));
+
+    let tool_entries: Vec<(String, Value)> = req
+        .tools
+        .iter()
+        .map(|tool| {
+            (
+                tool.name.clone(),
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    }
+                }),
+            )
+        })
+        .collect();
+
+    // Deferred-capable encoder receives `tools` on system messages and a synthetic system turn
+    // after the tool result referencing `fetch_weather`.
+    let deferred = super::super::inference::template_messages_with_tools(
+        messages,
+        req.tool_choice.clone(),
+        &[],
+        true,
+        &tool_entries,
+        true,
+    )
+    .unwrap();
+    assert_eq!(deferred[0]["role"], "system");
+    assert_eq!(deferred[1]["role"], "system");
+    assert_eq!(deferred[1]["tools"][0]["function"]["name"], "get_stock");
+    let tool_idx = deferred.iter().position(|m| m["role"] == "tool").unwrap();
+    assert!(
+        deferred[tool_idx]["content"].to_string().contains("fetch_weather"),
+        "expected tool_reference text in tool result content: {:?}",
+        deferred[tool_idx]["content"]
+    );
+    assert_eq!(deferred[tool_idx + 1]["role"], "system");
+    assert_eq!(deferred[tool_idx + 1]["tools"][0]["function"]["name"], "fetch_weather");
+
+    // Non-deferred encoder keeps all schemas upfront without mid-conversation system injection.
+    let eager = super::super::inference::template_messages_with_tools(
+        messages,
+        req.tool_choice.clone(),
+        &[],
+        true,
+        &tool_entries,
+        false,
+    )
+    .unwrap();
+    assert!(eager[0].get("tools").is_none());
+    assert_eq!(eager.iter().filter(|m| m["role"] == "system").count(), 1);
+
+    // Model-agnostic decode accepts all-deferred tools so non-deferred encoders can fall back eagerly;
+    // encoder-specific rejection is enforced in `request::template_inputs`.
+    let all_deferred = request(
+        Protocol::Messages,
+        json!({
+            "model": "test",
+            "max_tokens": 16,
+            "tools": [{
+                "name": "only_deferred",
+                "input_schema": {"type": "object"},
+                "defer_loading": true
+            }],
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    );
+    assert_eq!(all_deferred.tools.len(), 1);
+    assert!(all_deferred.tools[0].defer_loading);
+
+    // Reject `tool_addition` inside top-level `system` (supported only in `messages[]` system turns).
+    let err = decode(
+        Protocol::Messages,
+        json!({
+            "model": "test",
+            "max_tokens": 16,
+            "system": [{"type": "tool_addition", "tool": {"type": "tool_reference", "tool_name": "tool_search"}}],
+            "tools": [{"name": "tool_search", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+        false,
+    )
+    .err()
+    .expect("tool_addition in top-level system must be rejected");
+    assert!(
+        err.to_string().contains("unsupported") || err.to_string().contains("text"),
+        "got: {err}"
+    );
+
+    // Reject unknown tool in `tool_reference`.
+    let err = decode(
+        Protocol::Messages,
+        json!({
+            "model": "test",
+            "max_tokens": 16,
+            "tools": [{"name": "tool_search", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "tool_search", "input": {}}]},
+                {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": [{"type": "tool_reference", "tool_name": "missing_tool"}]
+                }]}
+            ]
+        }),
+        false,
+    )
+    .err()
+    .expect("unknown tool_reference must be rejected");
+    assert!(err.to_string().contains("missing_tool"), "got: {err}");
+
+    // Reject `tool_addition` in a user message.
+    let err = decode(
+        Protocol::Messages,
+        json!({
+            "model": "test",
+            "max_tokens": 16,
+            "tools": [{"name": "tool_search", "input_schema": {"type": "object"}}],
+            "messages": [{"role": "user", "content": [{"type": "tool_addition", "tool": {"type": "tool_reference", "tool_name": "tool_search"}}]}]
+        }),
+        false,
+    )
+    .err()
+    .expect("tool_addition in user message must be rejected");
+    assert!(err.to_string().contains("tool_addition"), "got: {err}");
+
+    // Reject unknown tool in `tool_addition`.
+    let err = decode(
+        Protocol::Messages,
+        json!({
+            "model": "test",
+            "max_tokens": 16,
+            "tools": [{"name": "tool_search", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_reference", "tool_name": "ghost_tool"}}]},
+                {"role": "user", "content": "hi"}
+            ]
+        }),
+        false,
+    )
+    .err()
+    .expect("unknown tool_addition must be rejected");
+    assert!(err.to_string().contains("ghost_tool"), "got: {err}");
+
+    // Reject non-boolean `defer_loading`.
+    let err = decode(
+        Protocol::Messages,
+        json!({
+            "model": "test",
+            "max_tokens": 16,
+            "tools": [{"name": "tool_search", "input_schema": {"type": "object"}, "defer_loading": "yes"}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+        false,
+    )
+    .err()
+    .expect("non-boolean defer_loading must be rejected");
+    assert!(err.to_string().contains("defer_loading"), "got: {err}");
+
+    // Mid-conversation `role: "system"` `tool_addition` inside `messages[]` decodes and emits
+    // a mid-conversation system message carrying the declared tool schema.
+    let mid_system_req = request(
+        Protocol::Messages,
+        json!({
+            "model": "test",
+            "max_tokens": 32,
+            "tools": [
+                {"name": "tool_search", "input_schema": {"type": "object"}},
+                {"name": "fetch_weather", "input_schema": {"type": "object"}, "defer_loading": true}
+            ],
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_reference", "tool_name": "fetch_weather"}}]},
+                {"role": "user", "content": "weather?"}
+            ]
+        }),
+    );
+    let Input::Conversation(mid_msgs) = &mid_system_req.input else {
+        panic!("expected conversation");
+    };
+    let mid_entries: Vec<(String, Value)> = mid_system_req
+        .tools
+        .iter()
+        .map(|tool| {
+            (
+                tool.name.clone(),
+                json!({"type": "function", "function": {"name": tool.name, "parameters": tool.parameters}}),
+            )
+        })
+        .collect();
+    let mid_deferred = super::super::inference::template_messages_with_tools(
+        mid_msgs,
+        ToolChoice::Auto,
+        &[],
+        true,
+        &mid_entries,
+        true,
+    )
+    .unwrap();
+    assert_eq!(mid_deferred.len(), 3);
+    assert_eq!(mid_deferred[1]["role"], "system");
+    assert_eq!(mid_deferred[1]["tools"][0]["function"]["name"], "fetch_weather");
+
+    // Chat and Responses ignore `defer_loading` (never defer schemas or reject on non-Messages).
+    for (protocol, body) in [
+        (
+            Protocol::Chat,
+            json!({
+                "model": "test",
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "only_tool",
+                        "parameters": {"type": "object"},
+                        "defer_loading": true
+                    }
+                }],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        ),
+        (
+            Protocol::Responses,
+            json!({
+                "model": "test",
+                "tools": [{
+                    "type": "function",
+                    "name": "only_tool",
+                    "parameters": {"type": "object"},
+                    "defer_loading": "ignored_on_responses"
+                }],
+                "input": "hi"
+            }),
+        ),
+    ] {
+        let req = request(protocol, body);
+        assert_eq!(req.tools.len(), 1);
+        assert!(
+            !req.tools[0].defer_loading,
+            "{protocol:?} must not set defer_loading"
+        );
+    }
+
+    // Filtered tool_entries (as used for ToolChoice::Named) skip unselected historical
+    // tool_reference/tool_addition blocks and omit empty synthetic system turns.
+    let named_entries = vec![(
+        "tool_search".to_owned(),
+        json!({"type": "function", "function": {"name": "tool_search", "parameters": {"type": "object"}}}),
+    )];
+    let named_rendered = super::super::inference::template_messages_with_tools(
+        messages,
+        ToolChoice::Named("tool_search".into()),
+        &[],
+        true,
+        &named_entries,
+        true,
+    )
+    .unwrap();
+    assert!(
+        named_rendered[0].get("tools").is_none(),
+        "unselected get_stock must not be injected on ToolChoice::Named"
+    );
+    assert_eq!(
+        named_rendered.iter().filter(|m| m["role"] == "system").count(),
+        1,
+        "empty synthetic system turn for unselected fetch_weather must be dropped"
+    );
+
+    // Bounded deferred schema expansion rejects OOM amplification across many turns before cloning.
+    let big_schema = json!({
+        "type": "function",
+        "function": {
+            "name": "huge_tool",
+            "description": "x".repeat(64 * 1024),
+            "parameters": {"type": "object"}
+        }
+    });
+    let big_entries = vec![("huge_tool".to_owned(), big_schema)];
+    let many_turns: Vec<super::super::inference::Message> = (0..80)
+        .map(|_| super::super::inference::Message {
+            role: super::super::inference::Role::System,
+            parts: vec![Part::ToolAddition("huge_tool".into())],
+            phase: None,
+        })
+        .collect();
+    let amp_err = super::super::inference::template_messages_with_tools(
+        &many_turns,
+        ToolChoice::Auto,
+        &[],
+        true,
+        &big_entries,
+        true,
+    )
+    .unwrap_err();
+    assert!(
+        amp_err.to_string().contains("deferred tool schema expansion"),
+        "expected expansion budget error, got: {amp_err}"
+    );
 }

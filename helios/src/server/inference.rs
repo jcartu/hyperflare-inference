@@ -53,6 +53,10 @@ pub enum Part {
         content: Vec<Part>,
         is_error: bool,
     },
+    /// A `tool_reference` block inside `tool_result` content referencing a declared tool by name.
+    ToolReference(String),
+    /// A `tool_addition` block inside a `system` message making a declared tool available at that turn.
+    ToolAddition(String),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tool {
@@ -67,6 +71,7 @@ pub struct Tool {
     /// Whether the client declared `parameters`; `parameters` holds an empty
     /// object schema otherwise.
     pub declared_parameters: bool,
+    pub defer_loading: bool,
     pub strict: bool,
     pub custom: bool,
     pub grammar: Option<ToolGrammar>,
@@ -201,6 +206,46 @@ impl Request {
                 return Err(format!("selected tool {name:?} is not declared in tools").into());
             }
         }
+        if let Input::Conversation(messages) = &self.input {
+            for message in messages {
+                for part in &message.parts {
+                    match part {
+                        Part::ToolAddition(name) => {
+                            if message.role != Role::System {
+                                return Err(
+                                    "tool_addition blocks can only be in system messages".into(),
+                                );
+                            }
+                            if !names.contains(name) {
+                                return Err(format!(
+                                    "tool_addition references unknown tool '{name}'"
+                                )
+                                .into());
+                            }
+                        }
+                        Part::ToolReference(_) => {
+                            return Err(
+                                "tool_reference blocks are only supported inside tool_result content"
+                                    .into(),
+                            );
+                        }
+                        Part::ToolResult { content, .. } => {
+                            for nested in content {
+                                if let Part::ToolReference(name) = nested
+                                    && !names.contains(name)
+                                {
+                                    return Err(format!(
+                                        "tool reference '{name}' not found in available tools"
+                                    )
+                                    .into());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         Ok(())
     }
     pub fn generation_count(&self) -> Result<usize> {
@@ -224,7 +269,9 @@ fn content(parts: &[Part]) -> Result<Value> {
     let mut values = Vec::new();
     for part in parts {
         match part {
-            Part::Text(text) => values.push(json!({"type":"text","text":text})),
+            Part::Text(text) | Part::ToolReference(text) => {
+                values.push(json!({"type":"text","text":text}))
+            }
             Part::Image(url) => values.push(json!({"type":"image_url","image_url":{"url":url}})),
             _ => return Err("tool result content must contain text or images".into()),
         }
@@ -248,6 +295,40 @@ pub fn template_messages(
     hints: &[(usize, usize)],
     failure_text: bool,
 ) -> Result<Vec<Value>> {
+    template_messages_with_tools(messages, tool_choice, hints, failure_text, &[], false)
+}
+
+/// Maximum total serialized bytes of deferred tool schemas expanded into mid-conversation
+/// system messages for a single request, preventing OOM amplification from repeated
+/// `tool_reference` or `tool_addition` blocks.
+pub(super) const MAX_DEFERRED_TOOL_EXPANSION_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) fn template_messages_with_tools(
+    messages: &[Message],
+    tool_choice: ToolChoice,
+    hints: &[(usize, usize)],
+    failure_text: bool,
+    tool_entries: &[(String, Value)],
+    emit_deferred_tool_messages: bool,
+) -> Result<Vec<Value>> {
+    let tool_catalog: std::collections::HashMap<&str, (&Value, usize)> = tool_entries
+        .iter()
+        .map(|(declared, value)| {
+            let size = serde_json::to_string(value).map_or(0, |s| s.len());
+            (declared.as_str(), (value, size))
+        })
+        .collect();
+    let mut expanded_bytes = 0usize;
+    let mut lookup_tool = |name: &str| -> Result<Option<Value>> {
+        let Some(&(value, size)) = tool_catalog.get(name) else {
+            return Ok(None);
+        };
+        expanded_bytes = expanded_bytes.saturating_add(size);
+        if expanded_bytes > MAX_DEFERRED_TOOL_EXPANSION_BYTES {
+            return Err("deferred tool schema expansion exceeds maximum size".into());
+        }
+        Ok(Some(value.clone()))
+    };
     let mut out = Vec::new();
     let lower_instructions = messages
         .iter()
@@ -262,10 +343,11 @@ pub fn template_messages(
         for instruction in instructions {
             let mut text = String::new();
             for part in &instruction.parts {
-                let Part::Text(value) = part else {
-                    return Err("system and developer instructions require text".into());
-                };
-                text.push_str(value);
+                match part {
+                    Part::Text(value) => text.push_str(value),
+                    Part::ToolAddition(_) => {}
+                    _ => return Err("system and developer instructions require text".into()),
+                }
             }
             if labeled {
                 let role = if instruction.role == Role::System {
@@ -295,9 +377,14 @@ pub fn template_messages(
         let mut current = json!({"role": message.role, "content": ""});
         let mut ordinary = Vec::new();
         let mut ordinary_hints = Vec::new();
+        let mut added_tools = Vec::new();
+        let mut seen_added = std::collections::HashSet::new();
+        let mut referenced_tools = Vec::new();
+        let mut seen_referenced = std::collections::HashSet::new();
         let flush = |current: &mut Value,
                      ordinary: &mut Vec<Part>,
                      hints: &mut Vec<usize>,
+                     added: &mut Vec<Value>,
                      out: &mut Vec<Value>|
          -> Result<()> {
             current["content"] = content(ordinary)?;
@@ -306,9 +393,13 @@ pub fn template_messages(
                 current["_checkpoint_hints"] = json!(hints);
                 hints.clear();
             }
+            if !added.is_empty() {
+                current["tools"] = Value::Array(std::mem::take(added));
+            }
             if current["content"] != ""
                 || current.get("reasoning_content").is_some()
                 || current.get("tool_calls").is_some()
+                || current.get("tools").is_some()
             {
                 out.push(current.clone());
             }
@@ -319,16 +410,38 @@ pub fn template_messages(
             match part {
                 Part::Text(_) | Part::Image(_) => {
                     if current.get("tool_calls").is_some() {
-                        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                        flush(
+                            &mut current,
+                            &mut ordinary,
+                            &mut ordinary_hints,
+                            &mut added_tools,
+                            &mut out,
+                        )?;
                     }
                     ordinary.push(part.clone());
                     if hints.contains(&(message_index, part_index + 1)) {
                         ordinary_hints.push(ordinary.len());
                     }
                 }
+                Part::ToolAddition(name) => {
+                    if emit_deferred_tool_messages && seen_added.insert(name.as_str()) {
+                        if let Some(tool) = lookup_tool(name)? {
+                            added_tools.push(tool);
+                        }
+                    }
+                }
+                Part::ToolReference(name) => {
+                    ordinary.push(Part::Text(name.clone()));
+                }
                 Part::Reasoning(text) => {
                     if !ordinary.is_empty() || current.get("tool_calls").is_some() {
-                        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                        flush(
+                            &mut current,
+                            &mut ordinary,
+                            &mut ordinary_hints,
+                            &mut added_tools,
+                            &mut out,
+                        )?;
                     }
                     let previous = current
                         .get("reasoning_content")
@@ -361,7 +474,23 @@ pub fn template_messages(
                     content: parts,
                     is_error,
                 } => {
-                    flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
+                    flush(
+                        &mut current,
+                        &mut ordinary,
+                        &mut ordinary_hints,
+                        &mut added_tools,
+                        &mut out,
+                    )?;
+                    if emit_deferred_tool_messages {
+                        for nested in parts {
+                            if let Part::ToolReference(tool_name) = nested
+                                && seen_referenced.insert(tool_name.as_str())
+                                && let Some(tool) = lookup_tool(tool_name)?
+                            {
+                                referenced_tools.push(tool);
+                            }
+                        }
+                    }
                     let mut parts = parts.clone();
                     if *is_error && failure_text {
                         parts.insert(0, Part::Text("Tool execution failed:".into()));
@@ -382,8 +511,21 @@ pub fn template_messages(
                 }
             }
         }
-        flush(&mut current, &mut ordinary, &mut ordinary_hints, &mut out)?;
-        if before == out.len() {
+        flush(
+            &mut current,
+            &mut ordinary,
+            &mut ordinary_hints,
+            &mut added_tools,
+            &mut out,
+        )?;
+        if !referenced_tools.is_empty() {
+            out.push(json!({"role":"system","content":"","tools":referenced_tools}));
+        }
+        let had_tool_addition = message
+            .parts
+            .iter()
+            .any(|part| matches!(part, Part::ToolAddition(_)));
+        if before == out.len() && !had_tool_addition {
             out.push(json!({"role":message.role,"content":""}));
         }
     }

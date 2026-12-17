@@ -638,9 +638,62 @@ pub(super) fn template_inputs<'a>(
     // Encoders without their own tool-choice and response-format syntax receive
     // shared instruction messages.
     let shared_lowering = !frontend.prompt_encoder().renders_tool_choice();
+    let renders_deferred = frontend.prompt_encoder().renders_deferred_tools();
+    if renders_deferred
+        && !request.tools.is_empty()
+        && request.tools.iter().all(|tool| tool.defer_loading)
+    {
+        return Err(Error::admission(
+            AdmissionError::Invalid,
+            "tools: at least one tool must have defer_loading=false",
+        ));
+    }
+    let format_tool = |tool: &super::inference::Tool, include_defer: bool| -> Value {
+        let base = match tool
+            .namespace_description
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        {
+            Some(prefix) => format!("{prefix}\n{}", tool.description),
+            None => tool.description.clone(),
+        };
+        let description = if let Some(grammar) = &tool.grammar {
+            format!(
+                "{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}",
+                grammar.syntax, grammar.source
+            )
+        } else {
+            base
+        };
+        let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
+        // TMLv0 distinguishes absent parameters from an empty object schema.
+        if !tool.declared_parameters
+            && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0
+        {
+            function.as_object_mut().unwrap().remove("parameters");
+        }
+        if include_defer && tool.defer_loading {
+            function["defer_loading"] = Value::Bool(true);
+        }
+        serde_json::json!({"type":"function", "function":function})
+    };
+    let deferred_tool_entries: Vec<(String, Value)> =
+        if renders_deferred && request.tool_choice != ToolChoice::None && !request.tools.is_empty() {
+            request
+                .tools
+                .iter()
+                .filter(|tool| match &request.tool_choice {
+                    ToolChoice::Named(name) => tool.native_name() == *name,
+                    _ => true,
+                })
+                .map(|tool| (tool.native_name(), format_tool(tool, false)))
+                .collect()
+        } else {
+            Vec::new()
+        };
     let (mut normalized, raw) = match &request.input {
         Input::Conversation(messages) => (
-            super::inference::template_messages(
+            super::inference::template_messages_with_tools(
                 messages,
                 if shared_lowering {
                     request.tool_choice.clone()
@@ -649,6 +702,8 @@ pub(super) fn template_inputs<'a>(
                 },
                 &request.checkpoint_hints,
                 !frontend.prompt_encoder().renders_tool_errors(),
+                &deferred_tool_entries,
+                renders_deferred && request.tool_choice != ToolChoice::None,
             )?,
             None,
         ),
@@ -713,32 +768,21 @@ pub(super) fn template_inputs<'a>(
     if request.tool_choice == ToolChoice::None {
         options.insert("tools".into(), Value::Array(vec![]));
     } else if !request.tools.is_empty() {
-        options.insert("tools".into(), Value::Array(request.tools.iter().filter(|tool| {
-            match &request.tool_choice {
-                ToolChoice::Named(name) => tool.native_name() == *name,
-                _ => true,
-            }
-        }).map(|tool| {
-            let base = match tool
-                .namespace_description
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                Some(prefix) => format!("{prefix}\n{}", tool.description),
-                None => tool.description.clone(),
-            };
-            let description = if let Some(grammar) = &tool.grammar {
-                format!("{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", grammar.syntax, grammar.source)
-            } else {
-                base
-            };
-            let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
-            // TMLv0 distinguishes absent parameters from an empty object schema.
-            if !tool.declared_parameters && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0 {
-                function.as_object_mut().unwrap().remove("parameters");
-            }
-            serde_json::json!({"type":"function", "function":function})
-        }).collect()));
+        let include_defer = renders_deferred && !matches!(request.tool_choice, ToolChoice::Named(_));
+        options.insert(
+            "tools".into(),
+            Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .filter(|tool| match &request.tool_choice {
+                        ToolChoice::Named(name) => tool.native_name() == *name,
+                        _ => true,
+                    })
+                    .map(|tool| format_tool(tool, include_defer))
+                    .collect(),
+            ),
+        );
     }
     if !options.contains_key("add_generation_prompt")
         && requests_continuation(options.get("continue_final_message"))
@@ -1013,6 +1057,7 @@ mod tests {
             parameters,
             raw_parameters: None,
             declared_parameters: true,
+            defer_loading: false,
             strict: true,
             custom: false,
             grammar: None,
@@ -1088,6 +1133,56 @@ mod tests {
         }).unwrap();
         assert!(describe_images(&[url], Some(&constrained), None).unwrap_err().to_string()
             .contains("max_image_tokens_per_image"));
+    }
+
+    #[test]
+    fn all_deferred_tools_rejected_only_on_deferred_capable_encoders() {
+        use crate::frontend::PromptEncoder;
+        use crate::server::protocol::{Protocol, decode};
+
+        let decoded = decode(
+            Protocol::Messages,
+            serde_json::json!({
+                "model": "test",
+                "max_tokens": 16,
+                "tools": [{
+                    "name": "only_deferred",
+                    "description": "Deferred tool",
+                    "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                    "defer_loading": true
+                }],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            false,
+        )
+        .expect("model-agnostic decode must accept all-deferred tools for eager fallback");
+
+        let ds41 = crate::frontend::test_frontend_for_encoder(PromptEncoder::DeepseekV41, None);
+        let err = template_inputs(&ds41, &decoded.request, 0)
+            .expect_err("DeepseekV41 must reject requests where all tools are deferred");
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Invalid(_))),
+            "expected HTTP 400 invalid admission error, got: {err:?}"
+        );
+        assert!(
+            err.to_string().contains("defer_loading=false"),
+            "unexpected error message: {err}"
+        );
+
+        let ds4 = crate::frontend::test_frontend_for_encoder(PromptEncoder::DeepseekV4, None);
+        let (_msgs, _raw, ds4_opts) = template_inputs(&ds4, &decoded.request, 0)
+            .expect("DeepseekV4 must fall back eagerly when all tools are deferred");
+        assert_eq!(ds4_opts["tools"][0]["function"]["name"], "only_deferred");
+        assert!(ds4_opts["tools"][0]["function"].get("defer_loading").is_none());
+
+        let jinja = crate::frontend::test_frontend_for_encoder(
+            PromptEncoder::Jinja,
+            Some("{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"),
+        );
+        let (_msgs, _raw, jinja_opts) = template_inputs(&jinja, &decoded.request, 0)
+            .expect("Jinja must fall back eagerly when all tools are deferred");
+        assert_eq!(jinja_opts["tools"][0]["function"]["name"], "only_deferred");
+        assert!(jinja_opts["tools"][0]["function"].get("defer_loading").is_none());
     }
 
     #[test]

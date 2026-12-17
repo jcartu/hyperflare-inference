@@ -598,7 +598,14 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   checkpoint candidates without overriding anchor priority
   ([exact endpoint capture](gpu-prefix-cache.md#exact-endpoint-capture));
   thinking blocks carry a `flare-thinking-v1:` local round-trip check (readable
-  thinking from other providers replays normally).
+  thinking from other providers replays normally); deferred tool loading accepts
+  `defer_loading: true` on client tools, `tool_reference` blocks inside
+  `tool_result` content, and `tool_addition` blocks inside `messages[]`
+  `system` turns (unknown tool names return HTTP 400; encoders with
+  mid-conversation system tool support require at least one tool with
+  `defer_loading: false` and withhold deferred schemas until referenced, while
+  other encoders accept the request, render all declared schemas up front, and
+  preserve `tool_reference` names as text).
 
 ## Stateless Responses and WebSocket mode
 
