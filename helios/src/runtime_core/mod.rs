@@ -312,6 +312,7 @@ pub struct NativeResources {
     host_vmm: bool,
     events: HashMap<String, Handle>,
     cache: Option<flare_selene::CacheGeometry>,
+    device_pages: Option<u32>,
     host_mappings: Vec<(u64, usize)>,
     #[cfg(unix)]
     host_mmap_spans: Vec<(u64, usize)>,
@@ -1564,6 +1565,7 @@ impl NativeResources {
                 host_vmm,
                 events: HashMap::new(),
                 cache: None,
+                device_pages: None,
                 host_mappings: Vec::new(),
                 #[cfg(unix)]
                 host_mmap_spans: Vec::new(),
