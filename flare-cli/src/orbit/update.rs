@@ -9,7 +9,7 @@
 use std::io::Read;
 use std::time::Duration;
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::Deserialize;
 
 use super::{Failure, constant_time_equal, hex, sha256, unhex32};
@@ -104,6 +104,79 @@ fn user_agent() -> String {
     format!("flare/{}", env!("CARGO_PKG_VERSION"))
 }
 
+fn normalize_api_base(api_base: &str) -> &str {
+    api_base.trim().trim_end_matches('/')
+}
+
+fn is_https_url(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+}
+
+fn api_base_host(api_base: &str) -> Option<&str> {
+    let base = normalize_api_base(api_base);
+    let (_, after_scheme) = base.split_once("://")?;
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
+    if host_port.starts_with('[') {
+        return None;
+    }
+    let host = host_port
+        .split_once(':')
+        .map_or(host_port, |(host, _)| host)
+        .trim_end_matches('.');
+    (!host.is_empty()).then_some(host)
+}
+
+fn is_default_github_api_base(api_base: &str) -> bool {
+    api_base_host(api_base).is_some_and(|host| host.eq_ignore_ascii_case("api.github.com"))
+}
+
+fn validate_official_download_url(asset_name: &str, download_url: &str) -> Result<(), Failure> {
+    let reject = || {
+        Err(format!(
+            "refusing release asset {asset_name} from unexpected download URL {download_url:?}"
+        )
+        .into())
+    };
+    let required_prefix = format!(
+        "https://github.com/{}/releases/download/",
+        crate::cli::DEFAULT_RELEASE_REPO
+    );
+    let Some(rest) = download_url.strip_prefix(&required_prefix) else {
+        return reject();
+    };
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| matches!(b, b'?' | b'#' | b'\\' | b'@' | 0..=0x20 | 0x7f))
+    {
+        return reject();
+    }
+    let mut segments = 0usize;
+    let mut last_segment = "";
+    for segment in rest.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return reject();
+        }
+        let lower = segment.to_ascii_lowercase();
+        if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+            return reject();
+        }
+        last_segment = segment;
+        segments += 1;
+    }
+    if segments != 2 || last_segment != asset_name {
+        return reject();
+    }
+    Ok(())
+}
+
 /// Resolve release metadata from a configurable GitHub API base URL.
 pub fn fetch_release_from(
     api_base: &str,
@@ -111,7 +184,7 @@ pub fn fetch_release_from(
     version: Option<&str>,
 ) -> Result<ReleaseInfo, Failure> {
     let (owner, name) = validate_repo(repo)?;
-    let base = api_base.trim_end_matches('/');
+    let base = normalize_api_base(api_base);
     let url = match version {
         Some(ver) => {
             let tag = normalize_tag(ver)?;
@@ -119,7 +192,10 @@ pub fn fetch_release_from(
         }
         None => format!("{base}/repos/{owner}/{name}/releases/latest"),
     };
-    let agent = http_agent(METADATA_TIMEOUT, base.starts_with("https://"));
+    let agent = http_agent(
+        METADATA_TIMEOUT,
+        is_https_url(base) || is_default_github_api_base(base),
+    );
     let mut response = agent
         .get(&url)
         .header("User-Agent", &user_agent())
@@ -201,18 +277,9 @@ fn download_and_extract_binary_with_limits(
     max_archive_bytes: u64,
     max_binary_bytes: u64,
 ) -> Result<Vec<u8>, Failure> {
-    if api_base == DEFAULT_GITHUB_API_BASE {
-        let required_prefix = format!(
-            "https://github.com/{}/releases/download/",
-            crate::cli::DEFAULT_RELEASE_REPO
-        );
-        if !asset.download_url.starts_with(&required_prefix) {
-            return Err(format!(
-                "refusing release asset {} from unexpected download URL {}",
-                asset.name, asset.download_url
-            )
-            .into());
-        }
+    let base = normalize_api_base(api_base);
+    if is_default_github_api_base(base) {
+        validate_official_download_url(&asset.name, &asset.download_url)?;
     }
     if let Some(size) = asset.size
         && size > max_archive_bytes
@@ -223,7 +290,10 @@ fn download_and_extract_binary_with_limits(
         )
         .into());
     }
-    let agent = http_agent(DOWNLOAD_TIMEOUT, api_base.starts_with("https://"));
+    let agent = http_agent(
+        DOWNLOAD_TIMEOUT,
+        is_https_url(base) || is_default_github_api_base(base),
+    );
     let mut response = agent
         .get(&asset.download_url)
         .header("User-Agent", &user_agent())
@@ -300,6 +370,16 @@ fn extract_flare_binary_from_tgz_with_limit(
     )
 }
 
+fn tar_padded_size(size: u64) -> Result<u64, Failure> {
+    Ok(size.checked_add(511).ok_or("tar entry size overflow")? / 512 * 512)
+}
+
+fn drain_to_eof(reader: &mut impl Read) -> Result<(), Failure> {
+    let mut scratch = [0u8; 8192];
+    while reader.read(&mut scratch)? != 0 {}
+    Ok(())
+}
+
 fn extract_flare_binary_from_tgz_with_limits(
     archive: &[u8],
     expected_os: &str,
@@ -308,7 +388,7 @@ fn extract_flare_binary_from_tgz_with_limits(
     max_expanded_bytes: u64,
 ) -> Result<Vec<u8>, Failure> {
     let mut decoder = BoundedReader {
-        inner: GzDecoder::new(archive),
+        inner: MultiGzDecoder::new(archive),
         read: 0,
         limit: max_expanded_bytes,
     };
@@ -332,11 +412,7 @@ fn extract_flare_binary_from_tgz_with_limits(
             if header_size > 64 * 1024 {
                 return Err("tar PAX extended header exceeds 64 KiB".into());
             }
-            let padded_size = header_size
-                .checked_add(511)
-                .ok_or("tar entry size overflow")?
-                / 512
-                * 512;
+            let padded_size = tar_padded_size(header_size)?;
             let mut raw = vec![0u8; header_size as usize];
             decoder.read_exact(&mut raw)?;
             discard_exact(&mut decoder, padded_size - header_size)?;
@@ -351,33 +427,40 @@ fn extract_flare_binary_from_tgz_with_limits(
         }
 
         if typeflag == b'g' {
-            let padded_size = header_size
-                .checked_add(511)
-                .ok_or("tar entry size overflow")?
-                / 512
-                * 512;
+            let padded_size = tar_padded_size(header_size)?;
             discard_exact(&mut decoder, padded_size)?;
             continue;
         }
 
-        let size = pax_size.take().unwrap_or(header_size);
-        let padded_size = size
-            .checked_add(511)
-            .ok_or("tar entry size overflow")?
-            / 512
-            * 512;
-
         if typeflag == b'L' {
-            if size > 64 * 1024 {
+            if header_size > 64 * 1024 {
                 return Err("tar GNU longname entry exceeds 64 KiB".into());
             }
-            let mut raw = vec![0u8; size as usize];
+            let padded_size = tar_padded_size(header_size)?;
+            let mut raw = vec![0u8; header_size as usize];
             decoder.read_exact(&mut raw)?;
-            discard_exact(&mut decoder, padded_size - size)?;
+            discard_exact(&mut decoder, padded_size - header_size)?;
             let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
             gnu_long_name = Some(String::from_utf8_lossy(&raw[..end]).into_owned());
             continue;
         }
+
+        if typeflag == b'K' {
+            if header_size > 64 * 1024 {
+                return Err("tar GNU longlink entry exceeds 64 KiB".into());
+            }
+            let padded_size = tar_padded_size(header_size)?;
+            discard_exact(&mut decoder, padded_size)?;
+            continue;
+        }
+
+        let raw_size = pax_size.take().unwrap_or(header_size);
+        let size = if matches!(typeflag, b'1'..=b'6') {
+            0
+        } else {
+            raw_size
+        };
+        let padded_size = tar_padded_size(size)?;
 
         let gnu_name = gnu_long_name.take();
         let entry_path = if let Some(path) = pax_path.take() {
@@ -386,7 +469,11 @@ fn extract_flare_binary_from_tgz_with_limits(
             long
         } else {
             let name = c_str_field(&header[0..100]);
-            let prefix = c_str_field(&header[345..500]);
+            let prefix = if &header[257..263] == b"ustar\0" {
+                c_str_field(&header[345..500])
+            } else {
+                ""
+            };
             if prefix.is_empty() {
                 name.to_owned()
             } else {
@@ -406,6 +493,7 @@ fn extract_flare_binary_from_tgz_with_limits(
             let mut binary = vec![0u8; size as usize];
             decoder.read_exact(&mut binary)?;
             validate_elf_binary(&binary, expected_os, expected_arch)?;
+            drain_to_eof(&mut decoder)?;
             return Ok(binary);
         }
 
@@ -1108,5 +1196,305 @@ pub(crate) mod tests {
         assert!(check_release_transport_compat("linux", "x86_64", true).is_err());
         assert!(check_release_transport_compat("linux", "x86_64", false).is_ok());
         assert!(check_release_transport_compat("linux", "aarch64", true).is_ok());
+    }
+
+    fn finish_tar_header(header: &mut [u8; 512]) {
+        header[148..156].fill(b' ');
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    }
+
+    fn make_tar_header(name: &str, typeflag: u8, size: usize, ustar_magic: &[u8; 8]) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        let name_bytes = name.as_bytes();
+        header[..name_bytes.len()].copy_from_slice(name_bytes);
+        header[100..107].copy_from_slice(b"0000755");
+        header[108..115].copy_from_slice(b"0000000");
+        header[116..123].copy_from_slice(b"0000000");
+        header[124..135].copy_from_slice(format!("{size:011o}").as_bytes());
+        header[136..147].copy_from_slice(b"00000000000");
+        header[156] = typeflag;
+        header[257..265].copy_from_slice(ustar_magic);
+        finish_tar_header(&mut header);
+        header
+    }
+
+    fn append_padded(tar: &mut Vec<u8>, data: &[u8]) {
+        tar.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            tar.resize(tar.len() + (512 - rem), 0);
+        }
+    }
+
+    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn pax_record(key: &str, value: &str) -> String {
+        let body = format!(" {key}={value}\n");
+        let mut digits = 1usize;
+        loop {
+            let total = digits + body.len();
+            let actual_digits = total.to_string().len();
+            if actual_digits == digits {
+                return format!("{total}{body}");
+            }
+            digits = actual_digits;
+        }
+    }
+
+    #[test]
+    fn official_origin_validation_normalizes_api_base_and_rejects_url_traversal() {
+        assert!(is_https_url("https://api.github.com"));
+        assert!(is_https_url("HTTPS://API.GITHUB.COM"));
+        assert!(!is_https_url("http://127.0.0.1:8080"));
+        assert!(!is_https_url("https:"));
+        // Multibyte UTF-8 straddling byte index 8 must not panic.
+        assert!(!is_https_url("http://\u{00e9}xample.test"));
+        assert!(!is_https_url("http://\u{2603}example.test"));
+
+        assert!(!is_default_github_api_base("http://127.0.0.1:8080"));
+        assert!(!is_default_github_api_base(
+            "https://api.github.com.evil.test"
+        ));
+        assert!(!is_default_github_api_base("https://[::1]:8443"));
+
+        let valid_url = format!(
+            "https://github.com/{}/releases/download/v0.4.2/flare-linux-amd64.tgz",
+            crate::cli::DEFAULT_RELEASE_REPO
+        );
+        validate_official_download_url("flare-linux-amd64.tgz", &valid_url).unwrap();
+
+        let evil_asset = ReleaseAsset {
+            name: "flare-linux-amd64.tgz".into(),
+            download_url: "https://evil.example/flare-linux-amd64.tgz".into(),
+            digest: None,
+            size: Some(64),
+        };
+        for api_base in [
+            "https://api.github.com/",
+            "https://api.github.com///",
+            "HTTPS://API.GITHUB.COM",
+            "  https://API.GitHub.com/  ",
+            "https://api.github.com:443",
+            "https://api.github.com:443/",
+            "https://api.github.com.",
+            "https://api.github.com.:443/",
+            "https://user@api.github.com",
+            "http://api.github.com",
+        ] {
+            assert!(
+                is_default_github_api_base(api_base),
+                "expected official GitHub API host for {api_base:?}"
+            );
+            let err =
+                download_and_extract_binary_for_base(api_base, &evil_asset, "linux", "x86_64")
+                    .unwrap_err()
+                    .to_string();
+            assert!(
+                err.contains("unexpected download URL"),
+                "api_base={api_base:?}, got: {err}"
+            );
+        }
+
+        let base_prefix = format!(
+            "https://github.com/{}/releases/download/",
+            crate::cli::DEFAULT_RELEASE_REPO
+        );
+        for bad_suffix in [
+            "",
+            "v0.4.2",
+            "v0.4.2/",
+            "/v0.4.2/flare-linux-amd64.tgz",
+            "v0.4.2//flare-linux-amd64.tgz",
+            "v0.4.2/./flare-linux-amd64.tgz",
+            "v0.4.2/extra/flare-linux-amd64.tgz",
+            "v0.4.2/other-asset.tgz",
+            "../../../evil/repo/releases/download/v1/flare-linux-amd64.tgz",
+            "v0.4.2/%2e%2e/flare-linux-amd64.tgz",
+            "v0.4.2/%2E/flare-linux-amd64.tgz",
+            "v0.4.2%2ffake/flare-linux-amd64.tgz",
+            "v0.4.2%2Ffake/flare-linux-amd64.tgz",
+            "v0.4.2/%5c/flare-linux-amd64.tgz",
+            "v0.4.2/flare-linux-amd64.tgz?token=1",
+            "v0.4.2/flare-linux-amd64.tgz#frag",
+            "v0.4.2/flare@evil.tgz",
+            "v0.4.2\\flare-linux-amd64.tgz",
+            "v0.4.2/flare linux.tgz",
+            "v0.4.2/flare\n.tgz",
+        ] {
+            let url = format!("{base_prefix}{bad_suffix}");
+            let err = validate_official_download_url("flare-linux-amd64.tgz", &url)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("unexpected download URL"),
+                "suffix={bad_suffix:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_flare_binary_verifies_gzip_trailer_handles_multi_member_and_bounds_tail() {
+        let elf = fake_elf("x86_64", b"gzip-trailer-check");
+        let valid_tgz = build_tgz(&[("flare/flare", &elf)]);
+        assert_eq!(
+            extract_flare_binary_from_tgz(&valid_tgz, "linux", "x86_64").unwrap(),
+            elf
+        );
+
+        // Corrupting the gzip CRC32 trailer must fail even though flare/flare bytes already decoded.
+        let mut bad_crc = valid_tgz.clone();
+        let len = bad_crc.len();
+        bad_crc[len - 8] ^= 0xff;
+        assert!(extract_flare_binary_from_tgz(&bad_crc, "linux", "x86_64").is_err());
+
+        // Corrupting the gzip ISIZE trailer must fail.
+        let mut bad_isize = valid_tgz.clone();
+        bad_isize[len - 4] ^= 0x01;
+        assert!(extract_flare_binary_from_tgz(&bad_isize, "linux", "x86_64").is_err());
+
+        // Truncating the gzip trailer or appending non-gzip trailing bytes must fail.
+        assert!(extract_flare_binary_from_tgz(&valid_tgz[..len - 4], "linux", "x86_64").is_err());
+        let mut trailing_garbage = valid_tgz.clone();
+        trailing_garbage.extend_from_slice(b"not-gzip");
+        assert!(extract_flare_binary_from_tgz(&trailing_garbage, "linux", "x86_64").is_err());
+        assert!(extract_flare_binary_from_tgz(&[], "linux", "x86_64").is_err());
+
+        // Multi-member concatenated gzip archives (including an empty member) decode cleanly.
+        let mut member1_tar = Vec::new();
+        member1_tar.extend_from_slice(&make_tar_header("flare/LICENSE", b'0', 10, b"ustar\x0000"));
+        append_padded(&mut member1_tar, b"Apache-2.0");
+        let mut member2_tar = Vec::new();
+        member2_tar.extend_from_slice(&make_tar_header(
+            "flare/flare",
+            b'0',
+            elf.len(),
+            b"ustar\x0000",
+        ));
+        append_padded(&mut member2_tar, &elf);
+        member2_tar.resize(member2_tar.len() + 1024, 0);
+        let mut multi_tgz = gzip_bytes(&member1_tar);
+        multi_tgz.extend_from_slice(&gzip_bytes(&[]));
+        multi_tgz.extend_from_slice(&gzip_bytes(&member2_tar));
+        assert_eq!(
+            extract_flare_binary_from_tgz(&multi_tgz, "linux", "x86_64").unwrap(),
+            elf
+        );
+
+        // Trailing decompressed data after flare/flare still obeys max_expanded_bytes.
+        let filler = vec![0x42u8; 16 * 1024];
+        let tail_bomb = build_tgz(&[("flare/flare", &elf), ("flare/trailing", &filler)]);
+        let err =
+            extract_flare_binary_from_tgz_with_limits(&tail_bomb, "linux", "x86_64", 4096, 8192)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            err.contains("decompressed release archive exceeds 8192-byte limit"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn extract_flare_binary_handles_pax_before_gnu_longname_old_gnu_and_header_only_entries() {
+        let elf = fake_elf("x86_64", b"tar-edge-pax-gnu");
+
+        // 1. PAX size override followed by GNU 'L' longname and GNU 'K' longlink must apply PAX
+        // size and GNU longname to the following file rather than consuming them on 'L' or 'K'.
+        let pax_payload = pax_record("size", &elf.len().to_string());
+        let long_payload = b"flare/flare\0";
+        let longlink_payload = b"ignored-link-target\0";
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&make_tar_header(
+            "PaxHeader/entry",
+            b'x',
+            pax_payload.len(),
+            b"ustar\x0000",
+        ));
+        append_padded(&mut tar, pax_payload.as_bytes());
+        tar.extend_from_slice(&make_tar_header(
+            "././@LongLink",
+            b'L',
+            long_payload.len(),
+            b"ustar  \0",
+        ));
+        append_padded(&mut tar, long_payload);
+        tar.extend_from_slice(&make_tar_header(
+            "././@LongLink",
+            b'K',
+            longlink_payload.len(),
+            b"ustar  \0",
+        ));
+        append_padded(&mut tar, longlink_payload);
+        tar.extend_from_slice(&make_tar_header("truncated", b'0', 0, b"ustar\x0000"));
+        append_padded(&mut tar, &elf);
+        tar.resize(tar.len() + 1024, 0);
+        let pax_gnu_tgz = gzip_bytes(&tar);
+        assert_eq!(
+            extract_flare_binary_from_tgz(&pax_gnu_tgz, "linux", "x86_64").unwrap(),
+            elf
+        );
+
+        // 2. Old-GNU header ("ustar  \0") with atime bytes at offset 345 must not prepend a prefix,
+        // while POSIX ustar ("ustar\x0000") still honors the prefix field.
+        let mut old_gnu_tar = Vec::new();
+        let mut old_gnu_hdr = make_tar_header("flare/flare", b'0', elf.len(), b"ustar  \0");
+        old_gnu_hdr[345..357].copy_from_slice(b"14700000000\0");
+        finish_tar_header(&mut old_gnu_hdr);
+        old_gnu_tar.extend_from_slice(&old_gnu_hdr);
+        append_padded(&mut old_gnu_tar, &elf);
+        old_gnu_tar.resize(old_gnu_tar.len() + 1024, 0);
+        assert_eq!(
+            extract_flare_binary_from_tgz(&gzip_bytes(&old_gnu_tar), "linux", "x86_64").unwrap(),
+            elf
+        );
+
+        let mut posix_prefix_tar = Vec::new();
+        let mut posix_hdr = make_tar_header("flare", b'0', elf.len(), b"ustar\x0000");
+        posix_hdr[345..350].copy_from_slice(b"flare");
+        finish_tar_header(&mut posix_hdr);
+        posix_prefix_tar.extend_from_slice(&posix_hdr);
+        append_padded(&mut posix_prefix_tar, &elf);
+        posix_prefix_tar.resize(posix_prefix_tar.len() + 1024, 0);
+        assert_eq!(
+            extract_flare_binary_from_tgz(&gzip_bytes(&posix_prefix_tar), "linux", "x86_64")
+                .unwrap(),
+            elf
+        );
+
+        // 3. Header-only entries ('1' hardlink through '6' FIFO) with nonzero size must not skip
+        // subsequent tar headers.
+        let mut header_only_tar = Vec::new();
+        for (name, typeflag) in [
+            ("flare/hardlink", b'1'),
+            ("flare/symlink", b'2'),
+            ("flare/chardev", b'3'),
+            ("flare/blockdev", b'4'),
+            ("flare/", b'5'),
+            ("flare/fifo", b'6'),
+        ] {
+            header_only_tar.extend_from_slice(&make_tar_header(
+                name,
+                typeflag,
+                4096,
+                b"ustar\x0000",
+            ));
+        }
+        header_only_tar.extend_from_slice(&make_tar_header(
+            "flare/flare",
+            b'0',
+            elf.len(),
+            b"ustar\x0000",
+        ));
+        append_padded(&mut header_only_tar, &elf);
+        header_only_tar.resize(header_only_tar.len() + 1024, 0);
+        assert_eq!(
+            extract_flare_binary_from_tgz(&gzip_bytes(&header_only_tar), "linux", "x86_64")
+                .unwrap(),
+            elf
+        );
     }
 }
