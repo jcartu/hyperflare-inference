@@ -58,12 +58,19 @@ impl PoolOffer {
         writer.finish()[5..].to_vec()
     }
 
-    fn agreement(&self, records: &[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> {
+    /// Encode this offer after verifying that enabled rank and world values fit in the `u32`
+    /// wire representation.
+    pub fn encode_checked(&self) -> Result<Vec<u8>> {
         if self.enabled && (u32::try_from(self.rank).is_err() || u32::try_from(self.world).is_err())
         {
             return Err(invalid("pool rank or world exceeds wire limit"));
         }
-        if records.len() != self.world || records.get(self.rank) != Some(&self.encode()) {
+        Ok(self.encode())
+    }
+
+    fn agreement(&self, records: &[Vec<u8>]) -> Result<Option<Vec<[u8; 16]>>> {
+        let expected = self.encode_checked()?;
+        if records.len() != self.world || records.get(self.rank) != Some(&expected) {
             return Err(invalid("pool rendezvous describes a different world"));
         }
         let mut uuids = Vec::new();
@@ -113,18 +120,119 @@ fn peer_ip_matches(accepted: IpAddr, expected: IpAddr) -> bool {
     accepted.to_canonical() == expected.to_canonical()
 }
 
+/// Bind a single wildcard IPv6 socket with `IPV6_V6ONLY = 0` so both IPv4 (including IPv4-mapped
+/// IPv6) and native IPv6 peers remain reachable on one listener through both pool and disk startup.
+#[cfg(unix)]
+fn bind_dual_stack_listener() -> std::io::Result<TcpListener> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos",
+    ))]
+    let sock_type = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    let sock_type = libc::SOCK_STREAM;
+
+    // SAFETY: Creates a new IPv6 stream socket descriptor; checked for `< 0` before wrapping.
+    let fd = unsafe { libc::socket(libc::AF_INET6, sock_type, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly created valid socket descriptor owned exclusively here.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    // SAFETY: `owned` is a valid open socket descriptor.
+    if unsafe { libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let v6only: libc::c_int = 0;
+    // SAFETY: `v6only` is a valid `c_int` matching `IPV6_V6ONLY`'s expected option length.
+    if unsafe {
+        libc::setsockopt(
+            owned.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&v6only as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `sockaddr_in6` is a plain C struct; zero-initialization represents `[::]:0`.
+    let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        addr.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+    }
+    addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+    addr.sin6_port = 0;
+    addr.sin6_addr = libc::in6_addr { s6_addr: [0; 16] };
+    // SAFETY: `addr` is properly initialized with exact length `size_of::<sockaddr_in6>()`.
+    if unsafe {
+        libc::bind(
+            owned.as_raw_fd(),
+            (&addr as *const libc::sockaddr_in6).cast(),
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `owned` is a bound stream socket.
+    if unsafe { libc::listen(owned.as_raw_fd(), 128) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(TcpListener::from(owned))
+}
+
+#[cfg(not(unix))]
+fn bind_dual_stack_listener() -> std::io::Result<TcpListener> {
+    Err(std::io::Error::from(ErrorKind::Unsupported))
+}
+
 struct PoolListeners {
-    v4: Option<(TcpListener, u16)>,
-    v6: Option<(TcpListener, u16)>,
-    first_v6: bool,
+    listener: TcpListener,
+    port: u16,
 }
 
 impl PoolListeners {
     fn bind(addresses: &[(SocketAddr, SocketAddr)]) -> Result<Self> {
-        let Some((_, first_local)) = addresses.first() else {
+        if addresses.is_empty() {
             return Err(invalid("a multi-host pool needs a peer rank"));
-        };
-        let first_v6 = first_local.ip().to_canonical().is_ipv6();
+        }
         let mut needs_v4 = false;
         let mut needs_v6 = false;
         for (_, local) in addresses {
@@ -133,72 +241,41 @@ impl PoolListeners {
                 IpAddr::V6(_) => needs_v6 = true,
             }
         }
-        let v4 = if needs_v4 {
-            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
-                .map_err(|e| record::io_failure("listen for pool ranks", e))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| record::io_failure("inspect pool listener", e))?
-                .port();
-            Some((listener, port))
+        let listener = if needs_v4 && needs_v6 {
+            bind_dual_stack_listener()
+                .map_err(|e| record::io_failure("listen for mixed-family pool ranks", e))?
         } else {
-            None
+            let wildcard = if needs_v6 {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            TcpListener::bind(wildcard)
+                .map_err(|e| record::io_failure("listen for pool ranks", e))?
         };
-        let v6 = if needs_v6 {
-            let listener = TcpListener::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0))
-                .map_err(|e| record::io_failure("listen for pool ranks", e))?;
-            let port = listener
-                .local_addr()
-                .map_err(|e| record::io_failure("inspect pool listener", e))?
-                .port();
-            Some((listener, port))
-        } else {
-            None
-        };
-        Ok(Self { v4, v6, first_v6 })
+        let port = listener
+            .local_addr()
+            .map_err(|e| record::io_failure("inspect pool listener", e))?
+            .port();
+        Ok(Self { listener, port })
     }
 
     fn advertised_address(&self, local: SocketAddr) -> Result<SocketAddr> {
-        let ip = local.ip().to_canonical();
-        let port = match ip {
-            IpAddr::V4(_) => self
-                .v4
-                .as_ref()
-                .map(|(_, port)| *port)
-                .ok_or_else(|| invalid("missing IPv4 pool listener"))?,
-            IpAddr::V6(_) => self
-                .v6
-                .as_ref()
-                .map(|(_, port)| *port)
-                .ok_or_else(|| invalid("missing IPv6 pool listener"))?,
-        };
-        Ok(SocketAddr::new(ip, port))
+        Ok(SocketAddr::new(local.ip().to_canonical(), self.port))
     }
 
     fn set_nonblocking(&self) -> Result<()> {
-        for listener in self.listeners() {
-            listener
-                .set_nonblocking(true)
-                .map_err(|e| record::io_failure("configure pool listener", e))?;
-        }
-        Ok(())
+        self.listener
+            .set_nonblocking(true)
+            .map_err(|e| record::io_failure("configure pool listener", e))
     }
 
-    fn listeners(&self) -> impl Iterator<Item = &TcpListener> {
-        self.v4
-            .as_ref()
-            .map(|(listener, _)| listener)
-            .into_iter()
-            .chain(self.v6.as_ref().map(|(listener, _)| listener))
+    fn accept(&self) -> std::io::Result<(TcpStream, SocketAddr)> {
+        self.listener.accept()
     }
 
     fn into_primary(self) -> Option<TcpListener> {
-        let primary = if self.first_v6 {
-            self.v6.or(self.v4)
-        } else {
-            self.v4.or(self.v6)
-        };
-        primary.map(|(listener, _)| listener)
+        Some(self.listener)
     }
 }
 
@@ -207,6 +284,24 @@ pub fn pool_rank_zero(
     offer: PoolOffer,
     records: &[Vec<u8>],
     addresses: &[(SocketAddr, SocketAddr)],
+    send: impl FnOnce(Vec<Vec<u8>>) -> Result<()>,
+) -> Result<Option<PoolPeers>> {
+    pool_rank_zero_with_timeouts(
+        offer,
+        records,
+        addresses,
+        CONNECT_TIMEOUT,
+        HANDSHAKE_TIMEOUT,
+        send,
+    )
+}
+
+fn pool_rank_zero_with_timeouts(
+    offer: PoolOffer,
+    records: &[Vec<u8>],
+    addresses: &[(SocketAddr, SocketAddr)],
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
     send: impl FnOnce(Vec<Vec<u8>>) -> Result<()>,
 ) -> Result<Option<PoolPeers>> {
     if offer.rank != 0 {
@@ -235,46 +330,55 @@ pub fn pool_rank_zero(
     send(offers)?;
     listeners.set_nonblocking()?;
     let mut links: Vec<Option<Link>> = (1..offer.world).map(|_| None).collect();
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let deadline = Instant::now() + connect_timeout;
     while links.iter().any(Option::is_none) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(invalid("peer ranks did not connect their pool links"));
+        }
+        let (stream, address) = match listeners.accept() {
+            Ok(pair) => pair,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(invalid("peer ranks did not connect their pool links"));
+                }
+                std::thread::sleep(IDLE.min(remaining));
+                continue;
+            }
+            Err(e) => return Err(record::io_failure("accept a pool rank", e)),
+        };
+        let Ok(mut link) = Link::new(stream) else {
+            continue;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(invalid("peer ranks did not connect their pool links"));
+        }
+        let wait = handshake_timeout.min(remaining);
+        let Ok(hello) = link.expect(HELLO, wait) else {
+            continue;
+        };
         if Instant::now() >= deadline {
             return Err(invalid("peer ranks did not connect their pool links"));
         }
-        let mut accepted_any = false;
-        for listener in listeners.listeners() {
-            let (stream, address) = match listener.accept() {
-                Ok(pair) => {
-                    accepted_any = true;
-                    pair
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
-                Err(e) => return Err(record::io_failure("accept a pool rank", e)),
-            };
-            let mut link = Link::new(stream)?;
-            let Ok(hello) = link.expect(HELLO, HANDSHAKE_TIMEOUT) else {
-                continue;
-            };
-            let mut reader = Reader(&hello);
-            let (Ok(offered), Ok(rank)) = (reader.take(16), reader.u32()) else {
-                continue;
-            };
-            let rank = rank as usize;
-            if offered != token
-                || !(1..offer.world).contains(&rank)
-                || links[rank - 1].is_some()
-                || !peer_ip_matches(address.ip(), addresses[rank - 1].0.ip())
-                || reader.end().is_err()
-            {
-                continue;
-            }
-            links[rank - 1] = Some(link);
-            if !links.iter().any(Option::is_none) {
-                break;
-            }
+        let mut reader = Reader(&hello);
+        let (Ok(offered), Ok(rank)) = (reader.take(16), reader.u32()) else {
+            continue;
+        };
+        let rank = rank as usize;
+        if offered != token
+            || !(1..offer.world).contains(&rank)
+            || links[rank - 1].is_some()
+            || !peer_ip_matches(address.ip(), addresses[rank - 1].0.ip())
+            || reader.end().is_err()
+        {
+            continue;
         }
-        if !accepted_any {
-            std::thread::sleep(IDLE);
+        if Instant::now() >= deadline {
+            return Err(invalid("peer ranks did not connect their pool links"));
         }
+        links[rank - 1] = Some(link);
     }
     Ok(Some(PoolPeers {
         links: links.into_iter().map(Option::unwrap).collect(),

@@ -6,6 +6,31 @@
 use super::*;
 use std::io::Write;
 
+fn ipv6_loopback_available() -> bool {
+    match TcpListener::bind("[::1]:0") {
+        Ok(probe) => {
+            drop(probe);
+            true
+        }
+        Err(error) if is_ipv6_unavailable(&error) => false,
+        Err(error) => panic!("unexpected error probing IPv6 loopback: {error}"),
+    }
+}
+
+fn is_ipv6_unavailable(error: &std::io::Error) -> bool {
+    if error.kind() == ErrorKind::AddrNotAvailable {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+    ) {
+        return true;
+    }
+    false
+}
+
 fn offer(rank: usize, enabled: bool) -> PoolOffer {
     PoolOffer {
         enabled,
@@ -33,7 +58,10 @@ fn pool_agreement_checks_identity_layout_world_and_rank_bindings() {
         codec_profile: Some([7; 32]),
         ..offer(rank, true)
     };
-    assert_eq!(with_codec(0).encode().len(), 1 + 32 + 16 + 4 + 4 + 16 + 1 + 32);
+    assert_eq!(
+        with_codec(0).encode().len(),
+        1 + 32 + 16 + 4 + 4 + 16 + 1 + 32
+    );
     let good_codec = vec![with_codec(0).encode(), with_codec(1).encode()];
     assert_eq!(
         with_codec(0).agreement(&good_codec).unwrap().unwrap(),
@@ -225,16 +253,32 @@ fn pool_rendezvous_rejects_wrong_role_and_mismatched_address_count() {
 
     #[cfg(target_pointer_width = "64")]
     {
-        let huge = PoolOffer {
-            rank: (u32::MAX as usize) + 1,
-            world: (u32::MAX as usize) + 2,
+        let over_u32 = (u32::MAX as usize) + 1;
+        let bad_rank = PoolOffer {
+            rank: over_u32,
+            world: 2,
             ..offer(1, true)
         };
-        let err = huge.agreement(&[]).unwrap_err();
-        assert!(err.to_string().contains("wire limit"), "{err}");
-        let err = pool_peer(huge, &[], || Ok(Vec::new()))
+        let bad_world = PoolOffer {
+            rank: 0,
+            world: over_u32,
+            ..offer(0, true)
+        };
+        for bad in [&bad_rank, &bad_world] {
+            let err = bad.encode_checked().unwrap_err();
+            assert!(err.to_string().contains("wire limit"), "{err}");
+            let err = bad.agreement(&[]).unwrap_err();
+            assert!(err.to_string().contains("wire limit"), "{err}");
+        }
+        let err = pool_peer(bad_rank, &[], || Ok(Vec::new()))
             .err()
             .expect("oversized peer rank must fail");
+        assert!(err.to_string().contains("wire limit"), "{err}");
+        let err = pool_rank_zero(bad_world, &[], &[(addr, addr)], |_| {
+            panic!("oversized world must fail before send")
+        })
+        .err()
+        .expect("oversized world must fail");
         assert!(err.to_string().contains("wire limit"), "{err}");
     }
 }
@@ -290,32 +334,104 @@ fn pool_rank_zero_accepts_ipv4_mapped_ipv6_peer_addresses() {
     );
 }
 
+fn dual_stack_ipv6_available() -> bool {
+    if !ipv6_loopback_available() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: Creates an IPv6 probe socket to check whether `IPV6_V6ONLY = 0` is permitted.
+        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            if is_dual_stack_unavailable(&error) {
+                return false;
+            }
+            panic!("unexpected error creating IPv6 probe socket: {error}");
+        }
+        // SAFETY: `fd` is a valid freshly created socket descriptor owned exclusively here.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let v6only: libc::c_int = 0;
+        // SAFETY: `v6only` matches `IPV6_V6ONLY`'s expected `c_int` option length.
+        if unsafe {
+            libc::setsockopt(
+                owned.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                (&v6only as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } != 0
+        {
+            let error = std::io::Error::last_os_error();
+            if is_dual_stack_unavailable(&error) {
+                return false;
+            }
+            panic!("unexpected error probing IPV6_V6ONLY=0: {error}");
+        }
+        true
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+fn is_dual_stack_unavailable(error: &std::io::Error) -> bool {
+    if is_ipv6_unavailable(error) || error.kind() == ErrorKind::Unsupported {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+    ) {
+        return true;
+    }
+    false
+}
+
 #[test]
-fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_preserves_primary_listener_family() {
+fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_keeps_listener_dual_stack() {
     assert!(PoolListeners::bind(&[]).is_err());
 
-    let Ok(probe) = TcpListener::bind("[::1]:0") else {
+    if !dual_stack_ipv6_available() {
         return;
-    };
-    drop(probe);
+    }
 
     let v4: SocketAddr = "127.0.0.1:42201".parse().unwrap();
+    let mapped_v4: SocketAddr = "[::ffff:127.0.0.1]:42201".parse().unwrap();
     let v6: SocketAddr = "[::1]:42202".parse().unwrap();
 
-    // Verify PoolListeners binds both families in either address order and preserves the first
-    // canonical address family as the primary listener.
-    for (pairs, expect_primary_v6) in [([(v4, v4), (v6, v6)], false), ([(v6, v6), (v4, v4)], true)]
-    {
+    // Mixed IPv4 (plain or mapped) + native IPv6 in either order yields a listener reachable by
+    // both families so the handed-off socket serves disk startup as well.
+    for pairs in [
+        [(v4, v4), (v6, v6)],
+        [(mapped_v4, mapped_v4), (v6, v6)],
+        [(v6, v6), (v4, v4)],
+    ] {
         let listeners = PoolListeners::bind(&pairs).unwrap();
-        assert!(listeners.v4.is_some() && listeners.v6.is_some());
         assert!(listeners.advertised_address(v4).unwrap().is_ipv4());
         assert!(listeners.advertised_address(v6).unwrap().is_ipv6());
         let primary = listeners.into_primary().unwrap();
-        assert_eq!(primary.local_addr().unwrap().is_ipv6(), expect_primary_v6);
+        let port = primary.local_addr().unwrap().port();
+        assert!(primary.local_addr().unwrap().is_ipv6());
+        let _c4 =
+            TcpStream::connect_timeout(&SocketAddr::new(v4.ip(), port), Duration::from_secs(2))
+                .unwrap();
+        let (_, accepted4) = primary.accept().unwrap();
+        assert!(peer_ip_matches(accepted4.ip(), v4.ip()));
+        let _c6 =
+            TcpStream::connect_timeout(&SocketAddr::new(v6.ip(), port), Duration::from_secs(2))
+                .unwrap();
+        let (_, accepted6) = primary.accept().unwrap();
+        assert!(peer_ip_matches(accepted6.ip(), v6.ip()));
     }
 
-    // Full 3-rank join with rank 1 over IPv4 and rank 2 over native IPv6, preceded by a stray
-    // closed TCP connection and a trailing-byte HELLO frame.
+    // Full 3-rank join with rank 1 over mapped IPv4 and rank 2 over native IPv6, preceded by a
+    // stray closed TCP connection and a trailing-byte HELLO frame, and verifying the returned
+    // listener still accepts both families on its handed-off port.
     let records = vec![
         offer_world(0, 3, true).encode(),
         offer_world(1, 3, true).encode(),
@@ -351,7 +467,7 @@ fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_preserves_primary_listen
         let zero_res = pool_rank_zero(
             offer_world(0, 3, true),
             &records,
-            &[(v4, v4), (v6, v6)],
+            &[(mapped_v4, mapped_v4), (v6, v6)],
             |offers| {
                 tx1.send(offers[1].clone()).unwrap();
                 tx2.send(offers[2].clone()).unwrap();
@@ -366,15 +482,6 @@ fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_preserves_primary_listen
     let mut peer1 = peer1.unwrap().unwrap();
     let mut peer2 = peer2.unwrap().unwrap();
     assert_eq!(zero.links.len(), 2);
-    assert!(
-        zero.listener
-            .as_ref()
-            .unwrap()
-            .0
-            .local_addr()
-            .unwrap()
-            .is_ipv4()
-    );
 
     let mut frame1 = Writer::new(POOL);
     frame1.bytes(&[1, 11]);
@@ -390,5 +497,62 @@ fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_preserves_primary_listen
     assert_eq!(
         peer2.links[0].expect(POOL, Duration::from_secs(5)).unwrap(),
         [2, 22]
+    );
+
+    // Confirm the handed-off listener remains reachable on both IPv4 and native IPv6.
+    let (handed_off, _) = zero.listener.take().unwrap();
+    handed_off.set_nonblocking(false).unwrap();
+    let port = handed_off.local_addr().unwrap().port();
+    let _c_v4 = TcpStream::connect_timeout(
+        &SocketAddr::new(mapped_v4.ip().to_canonical(), port),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let (_, a_v4) = handed_off.accept().unwrap();
+    assert!(peer_ip_matches(a_v4.ip(), mapped_v4.ip()));
+    let _c_v6 = TcpStream::connect_timeout(&SocketAddr::new(v6.ip(), port), Duration::from_secs(2))
+        .unwrap();
+    let (_, a_v6) = handed_off.accept().unwrap();
+    assert!(peer_ip_matches(a_v6.ip(), v6.ip()));
+}
+
+#[test]
+fn pool_rank_zero_caps_hello_wait_to_remaining_rendezvous_deadline() {
+    let addr: SocketAddr = "127.0.0.1:42300".parse().unwrap();
+    let records = vec![offer(0, true).encode(), offer(1, true).encode()];
+    let mut held_silent: Option<TcpStream> = None;
+
+    let started = Instant::now();
+    let result = pool_rank_zero_with_timeouts(
+        offer(0, true),
+        &records,
+        &[(addr, addr)],
+        Duration::from_millis(120),
+        Duration::from_secs(5),
+        |offers| {
+            let mut reader = Reader(&offers[1]);
+            let _ = reader.take(16)?;
+            let advertised: SocketAddr = reader.text()?.parse().unwrap();
+            // Connect synchronously before the rendezvous deadline starts and stay silent so
+            // rank zero always accepts the connection and enters `link.expect(HELLO, wait)`.
+            let silent = TcpStream::connect_timeout(&advertised, Duration::from_secs(2)).unwrap();
+            held_silent = Some(silent);
+            Ok(())
+        },
+    );
+    let elapsed = started.elapsed();
+    drop(held_silent);
+
+    let err = result
+        .err()
+        .expect("silent peer must fail at rendezvous deadline");
+    assert!(
+        err.to_string()
+            .contains("peer ranks did not connect their pool links"),
+        "{err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "HELLO wait was not capped to remaining rendezvous deadline: {elapsed:?}"
     );
 }
