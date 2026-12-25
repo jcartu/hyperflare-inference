@@ -63,7 +63,7 @@ pub enum SafetyVerdict {
     },
 }
 
-fn contains_git_component(path: &Path) -> bool {
+pub(crate) fn contains_git_component(path: &Path) -> bool {
     path.components().any(|component| {
         matches!(component, Component::Normal(seg) if seg.eq_ignore_ascii_case(".git"))
     })

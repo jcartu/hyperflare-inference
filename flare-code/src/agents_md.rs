@@ -13,11 +13,15 @@
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
+    collections::HashMap,
+    ffi::OsString,
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
+
+use crate::{safety::contains_git_component, session_store::is_valid_git_oid};
 
 /// File name searched in the repository root and in its ancestor directories.
 pub const AGENTS_MD_NAME: &str = "AGENTS.md";
@@ -31,11 +35,13 @@ pub const AGENTS_MD_TOTAL_BYTE_CAP: usize = 32 * 1024;
 /// Maximum number of ancestor directories inspected above the repository root.
 const MAX_ANCESTOR_DEPTH: usize = 8;
 
-// Limit link metadata separately from the guidance text budget.
+// Limit link metadata and cumulative tree reads separately from the guidance text budget.
 const MAX_GIT_SYMLINKS: usize = 40;
 const MAX_GIT_SYMLINK_BYTES: usize = 4096;
-// Each path lookup can launch a separate Git process.
 const MAX_GIT_PATH_STEPS: usize = 256;
+const MAX_GIT_TREE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_BATCH_DRAIN_BYTES: u64 = 64 * 1024;
+const MAX_BATCH_RESPAWNS: usize = MAX_ANCESTOR_DEPTH + 1;
 
 /// One `AGENTS.md` document from disk or a Git tree.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,19 +76,33 @@ pub fn discover_agents_docs_for_git_tree(
     discover(repo_root, Some(target_git_tree_oid))
 }
 
+fn has_disk_guidance_candidate(root: &Path) -> bool {
+    root.ancestors()
+        .take(MAX_ANCESTOR_DEPTH + 1)
+        .any(|dir| fs::symlink_metadata(dir.join(AGENTS_MD_NAME)).is_ok())
+}
+
 fn discover(repo_root: &Path, tree: Option<&str>) -> Vec<AgentsDoc> {
     let Ok(root) = repo_root.canonicalize() else {
         return Vec::new();
     };
-    let toplevel = git_toplevel(&root);
-    if let Some(oid) = tree
-        && toplevel
-            .as_deref()
-            .is_none_or(|top| !valid_git_tree(top, oid))
-    {
-        // Only a known snapshot can inherit guidance from disk ancestors.
+    if tree.is_none() && !has_disk_guidance_candidate(&root) {
         return Vec::new();
     }
+    let toplevel = git_toplevel(&root);
+    let mut git_batch = match tree {
+        Some(oid) => {
+            let Some(top) = toplevel.as_deref() else {
+                // Only a known snapshot can inherit guidance from disk ancestors.
+                return Vec::new();
+            };
+            let Some(batch) = GitBatchReader::open(top, oid) else {
+                return Vec::new();
+            };
+            Some(batch)
+        }
+        None => None,
+    };
     let display_root = if repo_root.is_absolute()
         && !repo_root
             .as_os_str()
@@ -102,8 +122,10 @@ fn discover(repo_root: &Path, tree: Option<&str>) -> Vec<AgentsDoc> {
             break;
         }
         let worktree = toplevel.as_deref().filter(|top| dir.starts_with(top));
-        let result = match (tree, worktree) {
-            (Some(oid), Some(top)) => read_agents_md_from_git_tree(top, oid, dir, &seen, remaining),
+        let result = match (tree, worktree, git_batch.as_mut()) {
+            (Some(oid), Some(top), Some(batch)) => {
+                read_agents_md_from_git_tree(batch, top, oid, dir, &seen, remaining)
+            }
             _ => read_agents_md_from_disk(
                 dir,
                 worktree,
@@ -209,7 +231,7 @@ fn resolve_ancestor_candidate(dir: &Path) -> Option<PathBuf> {
             }
             continue;
         }
-        if part.eq_ignore_ascii_case(".git") {
+        if contains_git_component(Path::new(&part)) {
             return None;
         }
         let parent_untrusted = dir_is_world_writable_or_unreadable(&current);
@@ -286,9 +308,7 @@ fn read_agents_md_from_disk(
     #[cfg(not(unix))]
     let target = candidate.canonicalize().ok()?;
     let relative = target.strip_prefix(worktree.unwrap_or(dir)).ok()?;
-    if relative
-        .iter()
-        .any(|part| part.eq_ignore_ascii_case(".git"))
+    if contains_git_component(relative)
         || rewinding.is_some_and(|top| target.starts_with(top))
         || seen.contains(&target)
         || !fs::symlink_metadata(&target).ok()?.is_file()
@@ -324,19 +344,341 @@ fn read_agents_md_from_disk(
     Some((target, bytes))
 }
 
-fn valid_oid(oid: &[u8]) -> bool {
-    matches!(oid.len(), 40 | 64) && oid.iter().all(u8::is_ascii_hexdigit)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeMode {
+    RegularFile,
+    Symlink,
+    Tree,
+    Other,
 }
 
-fn valid_git_tree(top: &Path, oid: &str) -> bool {
-    valid_oid(oid.as_bytes())
-        && git_command(top)
-            .args(["cat-file", "-t", oid])
-            .output()
-            .is_ok_and(|output| output.status.success() && output.stdout == b"tree\n")
+struct GitBatchProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl GitBatchProcess {
+    fn spawn(top: &Path) -> Option<Self> {
+        let mut child = git_command(top)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdin = child.stdin.take()?;
+        let stdout = BufReader::new(child.stdout.take()?);
+        Some(Self {
+            child,
+            stdin,
+            stdout,
+        })
+    }
+
+    fn kill_and_reap(mut self) {
+        drop(self.stdin);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn close_cleanly(mut self) {
+        drop(self.stdin);
+        drop(self.stdout);
+        let _ = self.child.wait();
+    }
+}
+
+enum HeaderQuery {
+    Present(u64),
+    Missing,
+    ProtocolError,
+}
+
+/// Reuses a single `git cat-file --batch` process across tree traversal and blob reads.
+struct GitBatchReader {
+    top: PathBuf,
+    process: Option<GitBatchProcess>,
+    trees: HashMap<String, Vec<u8>>,
+    cached_tree_bytes: u64,
+    respawns: usize,
+}
+
+impl Drop for GitBatchReader {
+    fn drop(&mut self) {
+        if let Some(process) = self.process.take() {
+            process.close_cleanly();
+        }
+    }
+}
+
+impl GitBatchReader {
+    fn open(top: &Path, root_tree_oid: &str) -> Option<Self> {
+        if !is_valid_git_oid(root_tree_oid) {
+            return None;
+        }
+        let mut reader = Self {
+            top: top.to_path_buf(),
+            process: Some(GitBatchProcess::spawn(top)?),
+            trees: HashMap::new(),
+            cached_tree_bytes: 0,
+            respawns: 0,
+        };
+        // Reading and caching the root tree validates that `root_tree_oid` names a tree object.
+        reader.load_tree(root_tree_oid)?;
+        Some(reader)
+    }
+
+    fn abort_process(&mut self) {
+        if let Some(process) = self.process.take() {
+            process.kill_and_reap();
+        }
+    }
+
+    fn ensure_process(&mut self) -> Option<&mut GitBatchProcess> {
+        if self.process.is_none() {
+            if self.respawns >= MAX_BATCH_RESPAWNS {
+                return None;
+            }
+            self.respawns += 1;
+            self.process = Some(GitBatchProcess::spawn(&self.top)?);
+        }
+        self.process.as_mut()
+    }
+
+    fn query_header(&mut self, oid: &str, expected_kind: &str) -> Option<u64> {
+        if !is_valid_git_oid(oid) {
+            return None;
+        }
+        let outcome = (|| -> HeaderQuery {
+            let Some(process) = self.ensure_process() else {
+                return HeaderQuery::ProtocolError;
+            };
+            if process.stdin.write_all(oid.as_bytes()).is_err()
+                || process.stdin.write_all(b"\n").is_err()
+                || process.stdin.flush().is_err()
+            {
+                return HeaderQuery::ProtocolError;
+            }
+
+            let mut header = String::new();
+            // A valid header fits a 64-hex SHA-256 OID, type, and u64 size.
+            if process
+                .stdout
+                .by_ref()
+                .take(128)
+                .read_line(&mut header)
+                .is_err()
+            {
+                return HeaderQuery::ProtocolError;
+            }
+            let Some(line) = header.strip_suffix('\n') else {
+                return HeaderQuery::ProtocolError;
+            };
+            let Some((returned_oid, rest)) = line.split_once(' ') else {
+                return HeaderQuery::ProtocolError;
+            };
+            if !returned_oid.eq_ignore_ascii_case(oid) {
+                return HeaderQuery::ProtocolError;
+            }
+            if rest == "missing" {
+                return HeaderQuery::Missing;
+            }
+            let Some((kind, size_str)) = rest.split_once(' ') else {
+                return HeaderQuery::ProtocolError;
+            };
+            if kind != expected_kind {
+                return HeaderQuery::ProtocolError;
+            }
+            match size_str.parse::<u64>() {
+                Ok(size) => HeaderQuery::Present(size),
+                Err(_) => HeaderQuery::ProtocolError,
+            }
+        })();
+        match outcome {
+            HeaderQuery::Present(size) => Some(size),
+            HeaderQuery::Missing => None,
+            HeaderQuery::ProtocolError => {
+                self.abort_process();
+                None
+            }
+        }
+    }
+
+    fn read_exact_with_newline(&mut self, size: usize) -> Option<Vec<u8>> {
+        let mut bytes = vec![0u8; size];
+        let mut terminator = [0u8; 1];
+        let ok = {
+            let process = self.process.as_mut()?;
+            process.stdout.read_exact(&mut bytes).is_ok()
+                && process.stdout.read_exact(&mut terminator).is_ok()
+                && terminator == [b'\n']
+        };
+        if !ok {
+            self.abort_process();
+            return None;
+        }
+        Some(bytes)
+    }
+
+    fn drain_with_newline(&mut self, size: u64) {
+        let mut remaining = size;
+        let mut buf = [0u8; 4096];
+        let mut terminator = [0u8; 1];
+        let ok = (|| -> Option<()> {
+            let process = self.process.as_mut()?;
+            while remaining > 0 {
+                let want = (remaining as usize).min(buf.len());
+                process.stdout.read_exact(&mut buf[..want]).ok()?;
+                remaining -= want as u64;
+            }
+            process.stdout.read_exact(&mut terminator).ok()?;
+            (terminator == [b'\n']).then_some(())
+        })()
+        .is_some();
+        if !ok {
+            self.abort_process();
+        }
+    }
+
+    fn load_tree(&mut self, tree_oid: &str) -> Option<&[u8]> {
+        let key = tree_oid.to_ascii_lowercase();
+        if !self.trees.contains_key(&key) {
+            let size = self.query_header(&key, "tree")?;
+            let next_total = self.cached_tree_bytes.checked_add(size)?;
+            if next_total > MAX_GIT_TREE_BYTES {
+                self.abort_process();
+                return None;
+            }
+            let raw = self.read_exact_with_newline(size as usize)?;
+            validate_raw_git_tree(&raw, key.len() / 2)?;
+            self.cached_tree_bytes = next_total;
+            self.trees.insert(key.clone(), raw);
+        }
+        self.trees.get(&key).map(Vec::as_slice)
+    }
+
+    fn lookup_entry(&mut self, tree_oid: &str, name: &[u8]) -> Option<(TreeMode, String)> {
+        let hash_len = tree_oid.len() / 2;
+        let raw = self.load_tree(tree_oid)?;
+        find_raw_git_tree_entry(raw, hash_len, name)
+    }
+
+    fn read_blob(
+        &mut self,
+        blob_oid: &str,
+        max_bytes: usize,
+        keep_partial: bool,
+    ) -> Option<Vec<u8>> {
+        let size = self.query_header(blob_oid, "blob")?;
+        if size <= max_bytes as u64 {
+            return self.read_exact_with_newline(size as usize);
+        }
+        if !keep_partial {
+            if size <= MAX_BATCH_DRAIN_BYTES {
+                self.drain_with_newline(size);
+            } else {
+                self.abort_process();
+            }
+            return None;
+        }
+        let want = max_bytes.saturating_add(1);
+        let mut bytes = vec![0u8; want];
+        let ok = self
+            .process
+            .as_mut()
+            .is_some_and(|process| process.stdout.read_exact(&mut bytes).is_ok());
+        // Always close the batch process after an unconsumed oversized blob tail.
+        self.abort_process();
+        ok.then_some(bytes)
+    }
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn parse_raw_tree_mode(mode_bytes: &[u8]) -> Option<TreeMode> {
+    if mode_bytes.is_empty() || !mode_bytes.iter().all(|b| (b'0'..=b'7').contains(b)) {
+        return None;
+    }
+    let mode = mode_bytes.iter().try_fold(0u32, |acc, &b| {
+        acc.checked_mul(8)?.checked_add(u32::from(b - b'0'))
+    })?;
+    Some(match mode & 0o170000 {
+        0o100000 => TreeMode::RegularFile,
+        0o120000 => TreeMode::Symlink,
+        0o040000 => TreeMode::Tree,
+        _ => TreeMode::Other,
+    })
+}
+
+fn validate_raw_git_tree(raw: &[u8], hash_len: usize) -> Option<()> {
+    if !matches!(hash_len, 20 | 32) {
+        return None;
+    }
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let space = raw[cursor..].iter().position(|&b| b == b' ')?;
+        parse_raw_tree_mode(&raw[cursor..cursor + space])?;
+        cursor += space + 1;
+        let nul = raw[cursor..].iter().position(|&b| b == 0)?;
+        if nul == 0 {
+            return None;
+        }
+        cursor += nul + 1;
+        if raw.len().saturating_sub(cursor) < hash_len {
+            return None;
+        }
+        cursor += hash_len;
+    }
+    Some(())
+}
+
+fn find_raw_git_tree_entry(
+    raw: &[u8],
+    hash_len: usize,
+    target_name: &[u8],
+) -> Option<(TreeMode, String)> {
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let space = raw[cursor..].iter().position(|&b| b == b' ')?;
+        let mode = parse_raw_tree_mode(&raw[cursor..cursor + space])?;
+        cursor += space + 1;
+        let nul = raw[cursor..].iter().position(|&b| b == 0)?;
+        let name = &raw[cursor..cursor + nul];
+        cursor += nul + 1;
+        if raw.len().saturating_sub(cursor) < hash_len {
+            return None;
+        }
+        if name == target_name {
+            return Some((mode, hex_encode_lower(&raw[cursor..cursor + hash_len])));
+        }
+        cursor += hash_len;
+    }
+    None
+}
+
+fn os_str_bytes(value: &std::ffi::OsStr) -> Option<&[u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(value.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        value.to_str().map(str::as_bytes)
+    }
 }
 
 fn read_agents_md_from_git_tree(
+    batch: &mut GitBatchReader,
     top: &Path,
     tree: &str,
     dir: &Path,
@@ -344,130 +686,102 @@ fn read_agents_md_from_git_tree(
     remaining: usize,
 ) -> Option<(PathBuf, Vec<u8>)> {
     let path = dir.strip_prefix(top).ok()?.join(AGENTS_MD_NAME);
-    let (target, blob_oid) = resolve_git_blob(top, tree, path)?;
+    let (target, blob_oid) = resolve_git_blob(batch, top, tree, &path)?;
     if seen.contains(&target) {
         return None;
     }
-    let bytes = read_git_blob(top, &blob_oid, remaining)?;
+    let bytes = batch.read_blob(&blob_oid, remaining, true)?;
     Some((target, bytes))
 }
 
 // Distinct paths may share a blob. Resolve both identities before reading guidance.
-fn resolve_git_blob(top: &Path, tree: &str, mut path: PathBuf) -> Option<(PathBuf, Vec<u8>)> {
-    let mut pending = Vec::new();
-    let mut links = 0;
+fn resolve_git_blob(
+    batch: &mut GitBatchReader,
+    top: &Path,
+    root_tree_oid: &str,
+    rel_path: &Path,
+) -> Option<(PathBuf, String)> {
+    let mut pending: Vec<OsString> = rel_path
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Some(name.to_owned()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if pending.is_empty() {
+        return None;
+    }
+    pending.reverse();
+
+    let mut current_path = PathBuf::new();
+    let mut tree_stack = vec![root_tree_oid.to_owned()];
+    let mut links = 0usize;
+
     for step in 0..MAX_GIT_PATH_STEPS {
-        // After a link, resolve each component before applying a subsequent `..`.
-        if links > 0 {
-            let part = pending.pop()?;
-            if part == "." {
-                continue;
-            }
-            if part == ".." {
-                if !path.pop() {
-                    return None;
-                }
-                continue;
-            }
-            path.push(part);
-        }
-        if path.as_os_str().is_empty()
-            || path.components().any(|part| match part {
-                Component::Normal(name) => name.eq_ignore_ascii_case(".git"),
-                _ => true,
-            })
-        {
-            return None;
-        }
-        let output = git_command(top)
-            .args(["--literal-pathspecs", "ls-tree", "-z", tree, "--"])
-            .arg(&path)
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let entry = output.stdout.split(|&b| b == b'\t').next()?;
-        if let Some(oid) = entry
-            .strip_prefix(b"100644 blob ")
-            .or_else(|| entry.strip_prefix(b"100755 blob "))
-        {
-            return pending.is_empty().then(|| (top.join(path), oid.to_vec()));
-        }
-        if entry.is_empty() && links == 0 {
-            // A directory in the requested path can itself be a link in the snapshot.
-            pending.push(path.file_name()?.to_owned());
-            path.pop();
+        let part = pending.pop()?;
+        if part == "." {
             continue;
         }
-        if let Some(oid) = entry.strip_prefix(b"120000 blob ") {
-            links += 1;
-            if links > MAX_GIT_SYMLINKS {
+        if part == ".." {
+            if tree_stack.len() <= 1 || !current_path.pop() {
                 return None;
             }
-            let link = read_git_blob(top, oid, MAX_GIT_SYMLINK_BYTES)?;
-            let destination = git_path(&link)?;
-            if link.is_empty()
-                || link.len() > MAX_GIT_SYMLINK_BYTES
-                || destination.has_root()
-                || (pending.is_empty()
-                    && (link.ends_with(b"/") || link.ends_with(b"/.") || link == b"."))
-                || destination.iter().count() + pending.len() > MAX_GIT_PATH_STEPS - step - 1
-            {
-                return None;
-            }
-            path.pop();
-            pending.extend(destination.iter().rev().map(ToOwned::to_owned));
-        } else if !entry.starts_with(b"040000 tree ") || links == 0 {
+            tree_stack.pop();
+            continue;
+        }
+        if contains_git_component(Path::new(&part)) {
             return None;
+        }
+        let name_bytes = os_str_bytes(part.as_os_str())?;
+        let current_tree = tree_stack.last()?.clone();
+        let (mode, oid) = batch.lookup_entry(&current_tree, name_bytes)?;
+        match mode {
+            TreeMode::RegularFile => {
+                if !pending.is_empty() {
+                    return None;
+                }
+                current_path.push(&part);
+                return Some((top.join(current_path), oid));
+            }
+            TreeMode::Tree => {
+                if pending.is_empty() {
+                    return None;
+                }
+                current_path.push(&part);
+                tree_stack.push(oid);
+            }
+            TreeMode::Symlink => {
+                links += 1;
+                if links > MAX_GIT_SYMLINKS {
+                    return None;
+                }
+                let link = batch.read_blob(&oid, MAX_GIT_SYMLINK_BYTES, false)?;
+                let destination = git_path(&link)?;
+                if link.is_empty()
+                    || destination.has_root()
+                    || (pending.is_empty()
+                        && (link.ends_with(b"/") || link.ends_with(b"/.") || link == b"."))
+                {
+                    return None;
+                }
+                let parts: Vec<OsString> = destination
+                    .components()
+                    .map(|component| match component {
+                        Component::Normal(name) => Some(name.to_owned()),
+                        Component::CurDir => Some(OsString::from(".")),
+                        Component::ParentDir => Some(OsString::from("..")),
+                        Component::RootDir | Component::Prefix(_) => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                if parts.is_empty() || parts.len() + pending.len() > MAX_GIT_PATH_STEPS - step - 1 {
+                    return None;
+                }
+                pending.extend(parts.into_iter().rev());
+            }
+            TreeMode::Other => return None,
         }
     }
     None
-}
-
-fn read_git_blob(top: &Path, blob_oid: &[u8], remaining: usize) -> Option<Vec<u8>> {
-    if !valid_oid(blob_oid) {
-        return None;
-    }
-    let mut child = git_command(top)
-        .args(["cat-file", "--batch"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let result = (|| {
-        let mut stdin = child.stdin.take()?;
-        stdin.write_all(blob_oid).ok()?;
-        stdin.write_all(b"\n").ok()?;
-        drop(stdin);
-
-        let mut stdout = BufReader::new(child.stdout.take()?);
-        let mut header = String::new();
-        // A missing entry echoes the request, but a blob header fits a SHA-256 ID and u64 size.
-        stdout.by_ref().take(128).read_line(&mut header).ok()?;
-        let (oid, size) = header.strip_suffix('\n')?.split_once(" blob ")?;
-        if oid.as_bytes() != blob_oid {
-            return None;
-        }
-        let size = size.parse::<u64>().ok()?;
-        let mut bytes = vec![0; size.min(remaining.saturating_add(1) as u64) as usize];
-        stdout.read_exact(&mut bytes).ok()?;
-        if bytes.len() <= remaining {
-            let mut terminator = [0];
-            stdout.read_exact(&mut terminator).ok()?;
-            if terminator != [b'\n'] {
-                return None;
-            }
-        }
-        Some(bytes)
-    })();
-    // Closing the pipe and reaping Git also covers rejected headers and short reads.
-    if result.as_ref().is_none_or(|bytes| bytes.len() > remaining) {
-        let _ = child.kill();
-    }
-    let status = child.wait().ok()?;
-    result.filter(|bytes| bytes.len() > remaining || status.success())
 }
 
 /// Renders discovered guidance as one system-prompt section, or `None` when nothing was found.
@@ -1027,7 +1341,8 @@ mod tests {
         fs::write(repo.join(AGENTS_MD_NAME), "a\u{540d}tail").unwrap();
         let tree = capture_git_tree_oid(&repo).unwrap();
         let disk = read_agents_md_from_disk(&root, Some(&root), None, &[], 2).unwrap();
-        let git = read_agents_md_from_git_tree(&root, &tree, &root, &[], 2).unwrap();
+        let mut batch = GitBatchReader::open(&root, &tree).unwrap();
+        let git = read_agents_md_from_git_tree(&mut batch, &root, &tree, &root, &[], 2).unwrap();
         assert_eq!(disk.1, b"a\xe5\x90");
         assert_eq!(git.1, disk.1);
         let mut outer = doc(&repo, "a");
@@ -1149,5 +1464,194 @@ mod tests {
             dir.path().join(AGENTS_MD_NAME).display()
         )));
         assert!(section.contains("rules\n"));
+    }
+
+    #[test]
+    fn plain_discovery_without_agents_md_has_no_disk_candidate() {
+        let (_temp, repo) = worktree();
+        let nested = repo.join("a/b/c");
+        fs::create_dir_all(&nested).unwrap();
+        let canonical = nested.canonicalize().unwrap();
+        assert!(!has_disk_guidance_candidate(&canonical));
+        assert!(discover_agents_docs(&nested).is_empty());
+    }
+
+    #[test]
+    fn rewind_enforces_git_symlink_byte_cap_empty_and_uppercase_tree_oid() {
+        let (_temp, repo) = worktree();
+        fs::write(repo.join("rules.md"), "rules").unwrap();
+        assert!(
+            git_command(&repo)
+                .args(["add", "rules.md"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let write_symlink_tree = |link_bytes: &[u8]| -> String {
+            let mut hash = git_command(&repo)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            hash.stdin.take().unwrap().write_all(link_bytes).unwrap();
+            let hash_out = hash.wait_with_output().unwrap();
+            assert!(hash_out.status.success());
+            let blob_oid = String::from_utf8(hash_out.stdout)
+                .unwrap()
+                .trim()
+                .to_owned();
+
+            let cacheinfo = format!("120000,{blob_oid},{AGENTS_MD_NAME}");
+            let update = git_command(&repo)
+                .args(["update-index", "--add", "--cacheinfo", &cacheinfo])
+                .output()
+                .unwrap();
+            assert!(update.status.success());
+            let write_tree = git_command(&repo).arg("write-tree").output().unwrap();
+            assert!(write_tree.status.success());
+            String::from_utf8(write_tree.stdout)
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+
+        // 0-byte 120000 symlink blob must be rejected.
+        let empty_tree = write_symlink_tree(b"");
+        assert!(discover_agents_docs_for_git_tree(&repo, &empty_tree).is_empty());
+
+        // Guard-sensitive MAX_GIT_SYMLINK_BYTES check: exact 4096-byte link to `rules.md`
+        // resolves cleanly (including uppercase tree OID), while 4097-byte link is rejected.
+        let padded_link = |len: usize| format!(".{}rules.md", "/".repeat(len - 9)).into_bytes();
+        let at_cap_tree = write_symlink_tree(&padded_link(MAX_GIT_SYMLINK_BYTES));
+        assert_eq!(
+            discover_agents_docs_for_git_tree(&repo, &at_cap_tree),
+            [doc(&repo, "rules")]
+        );
+        assert_eq!(
+            discover_agents_docs_for_git_tree(&repo, &at_cap_tree.to_ascii_uppercase()),
+            [doc(&repo, "rules")]
+        );
+        let over_cap_tree = write_symlink_tree(&padded_link(MAX_GIT_SYMLINK_BYTES + 1));
+        assert!(discover_agents_docs_for_git_tree(&repo, &over_cap_tree).is_empty());
+
+        // 65 KiB 120000 symlink blob (above MAX_BATCH_DRAIN_BYTES) is rejected and still
+        // allows a subsequent level to resolve cleanly via lazy batch respawn.
+        let huge_sub = repo.join("sub");
+        fs::create_dir_all(&huge_sub).unwrap();
+        let mut root_hash = git_command(&repo)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        root_hash
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"parent guidance")
+            .unwrap();
+        let root_blob = String::from_utf8(root_hash.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        let mut huge_hash = git_command(&repo)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        huge_hash
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&vec![b'x'; (MAX_BATCH_DRAIN_BYTES as usize) + 1024])
+            .unwrap();
+        let huge_blob = String::from_utf8(huge_hash.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert!(
+            git_command(&repo)
+                .args([
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{root_blob},{AGENTS_MD_NAME}"),
+                    "--cacheinfo",
+                    &format!("120000,{huge_blob},sub/{AGENTS_MD_NAME}"),
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mixed_tree = String::from_utf8(
+            git_command(&repo)
+                .arg("write-tree")
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        assert_eq!(
+            discover_agents_docs_for_git_tree(&huge_sub, &mixed_tree),
+            [doc(&repo, "parent guidance")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_worktree_ancestor_enforces_symlink_hop_path_step_and_absolute_in_dir_guards() {
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        let ancestor = temp.path().join("ancestor");
+        let leaf = ancestor.join("leaf");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&leaf).unwrap();
+        let canonical_ancestor = ancestor.canonicalize().unwrap();
+        let canonical_outside = outside.canonicalize().unwrap();
+        fs::write(ancestor.join("rules.md"), "ancestor rules").unwrap();
+        fs::write(outside.join("secret.md"), "outside secret").unwrap();
+
+        let guidance = ancestor.join(AGENTS_MD_NAME);
+
+        // 1. Absolute symlink pointing inside `ancestor` is accepted; outside is rejected.
+        symlink(canonical_ancestor.join("rules.md"), &guidance).unwrap();
+        assert_eq!(
+            discover_agents_docs(&leaf),
+            [doc(&ancestor, "ancestor rules")]
+        );
+        fs::remove_file(&guidance).unwrap();
+        symlink(canonical_outside.join("secret.md"), &guidance).unwrap();
+        assert!(discover_agents_docs(&leaf).is_empty());
+
+        // 2. Symlink hop limit: chain of MAX_GIT_SYMLINKS succeeds; +1 hop is rejected.
+        fs::remove_file(&guidance).unwrap();
+        let mut target = PathBuf::from("rules.md");
+        for i in 1..MAX_GIT_SYMLINKS {
+            let link_name = PathBuf::from(format!("hop_{i}"));
+            symlink(&target, ancestor.join(&link_name)).unwrap();
+            target = link_name;
+        }
+        symlink(&target, &guidance).unwrap();
+        assert_eq!(
+            discover_agents_docs(&leaf),
+            [doc(&ancestor, "ancestor rules")]
+        );
+        fs::remove_file(&guidance).unwrap();
+        symlink(&target, ancestor.join("hop_extra")).unwrap();
+        symlink("hop_extra", &guidance).unwrap();
+        assert!(discover_agents_docs(&leaf).is_empty());
+
+        // 3. Path-step limit: > MAX_GIT_PATH_STEPS components inside ancestor is rejected.
+        fs::remove_file(&guidance).unwrap();
+        fs::create_dir(ancestor.join("d")).unwrap();
+        let long_rel = "d/../".repeat(MAX_GIT_PATH_STEPS / 2) + "rules.md";
+        symlink(&long_rel, &guidance).unwrap();
+        assert!(discover_agents_docs(&leaf).is_empty());
     }
 }
