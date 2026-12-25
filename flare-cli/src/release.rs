@@ -145,10 +145,22 @@ impl<R: Read> Read for BoundedReader<R> {
     }
 }
 
-/// Parse POSIX.1-2001 PAX extended header records (`<length> <key>=<value>\n`), extracting
-/// `path` and `size` overrides when present. Fails closed on malformed records.
+/// Parsed PAX extended-header update for a keyword (`path` or `size`).
+///
+/// Per POSIX.1-2001 `pax`, a zero-length value (`<len> <key>=\n`) deletes any prior override.
 #[cfg(any(unix, test))]
-pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Failure> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PaxValue<T> {
+    Set(T),
+    Clear,
+}
+
+/// Parse POSIX.1-2001 PAX extended header records (`<length> <key>=<value>\n`), returning
+/// `Set` / `Clear` updates for `path` and `size` when present. Fails closed on malformed records.
+#[cfg(any(unix, test))]
+pub(crate) fn parse_pax_record_updates(
+    data: &[u8],
+) -> Result<(Option<PaxValue<String>>, Option<PaxValue<u64>>), Failure> {
     let mut path = None;
     let mut size = None;
     let mut offset = 0usize;
@@ -174,21 +186,45 @@ pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u
             let key = &kv[..eq];
             let value = &kv[eq + 1..];
             if key == b"path" {
-                let text = std::str::from_utf8(value)
-                    .map_err(|e| format!("invalid PAX path UTF-8: {e}"))?;
-                path = Some(text.to_owned());
+                if value.is_empty() {
+                    path = Some(PaxValue::Clear);
+                } else {
+                    let text = std::str::from_utf8(value)
+                        .map_err(|e| format!("invalid PAX path UTF-8: {e}"))?;
+                    path = Some(PaxValue::Set(text.to_owned()));
+                }
             } else if key == b"size" {
-                let text = std::str::from_utf8(value)
-                    .map_err(|e| format!("invalid PAX size UTF-8: {e}"))?;
-                let parsed: u64 = text
-                    .parse()
-                    .map_err(|e| format!("invalid PAX size {text:?}: {e}"))?;
-                size = Some(parsed);
+                if value.is_empty() {
+                    size = Some(PaxValue::Clear);
+                } else {
+                    let text = std::str::from_utf8(value)
+                        .map_err(|e| format!("invalid PAX size UTF-8: {e}"))?;
+                    let parsed: u64 = text
+                        .parse()
+                        .map_err(|e| format!("invalid PAX size {text:?}: {e}"))?;
+                    size = Some(PaxValue::Set(parsed));
+                }
             }
         }
         offset += record_len;
     }
     Ok((path, size))
+}
+
+/// Parse POSIX.1-2001 PAX extended header records (`<length> <key>=<value>\n`), extracting
+/// `path` and `size` overrides when present. Fails closed on malformed records.
+#[cfg(any(unix, test))]
+pub(crate) fn parse_pax_records(data: &[u8]) -> Result<(Option<String>, Option<u64>), Failure> {
+    let (path, size) = parse_pax_record_updates(data)?;
+    let path_val = match path {
+        Some(PaxValue::Set(p)) => Some(p),
+        Some(PaxValue::Clear) | None => None,
+    };
+    let size_val = match size {
+        Some(PaxValue::Set(s)) => Some(s),
+        Some(PaxValue::Clear) | None => None,
+    };
+    Ok((path_val, size_val))
 }
 
 #[cfg(any(unix, test))]
@@ -205,6 +241,18 @@ pub(crate) fn read_full_block(reader: &mut impl Read, buf: &mut [u8; 512]) -> Re
         read += n;
     }
     Ok(true)
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn tar_padded_size(size: u64) -> Result<u64, Failure> {
+    Ok(size.checked_add(511).ok_or("tar entry size overflow")? / 512 * 512)
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn drain_to_eof(reader: &mut impl Read) -> Result<(), Failure> {
+    let mut scratch = [0u8; 8192];
+    while reader.read(&mut scratch)? != 0 {}
+    Ok(())
 }
 
 #[cfg(any(unix, test))]
