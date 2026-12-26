@@ -4,32 +4,9 @@
  */
 
 use super::*;
+use crate::testing::ipv6_loopback_available;
 use std::io::Write;
-
-fn ipv6_loopback_available() -> bool {
-    match TcpListener::bind("[::1]:0") {
-        Ok(probe) => {
-            drop(probe);
-            true
-        }
-        Err(error) if is_ipv6_unavailable(&error) => false,
-        Err(error) => panic!("unexpected error probing IPv6 loopback: {error}"),
-    }
-}
-
-fn is_ipv6_unavailable(error: &std::io::Error) -> bool {
-    if error.kind() == ErrorKind::AddrNotAvailable {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
-    ) {
-        return true;
-    }
-    false
-}
+use std::net::{IpAddr, Ipv4Addr, TcpListener};
 
 fn offer(rank: usize, enabled: bool) -> PoolOffer {
     PoolOffer {
@@ -48,8 +25,8 @@ fn pool_agreement_checks_identity_layout_world_and_rank_bindings() {
     let zero = offer(0, true);
     let peer = offer(1, true);
     // Uncompressed offers omit the trailing codec profile bytes to stay wire-identical to legacy peers.
-    assert_eq!(zero.encode().len(), 1 + 32 + 16 + 4 + 4 + 16);
-    let good = vec![zero.encode(), peer.encode()];
+    assert_eq!(zero.encode().unwrap().len(), 1 + 32 + 16 + 4 + 4 + 16);
+    let good = vec![zero.encode().unwrap(), peer.encode().unwrap()];
     assert_eq!(
         zero.agreement(&good).unwrap().unwrap(),
         vec![[1; 16], [2; 16]]
@@ -59,10 +36,13 @@ fn pool_agreement_checks_identity_layout_world_and_rank_bindings() {
         ..offer(rank, true)
     };
     assert_eq!(
-        with_codec(0).encode().len(),
+        with_codec(0).encode().unwrap().len(),
         1 + 32 + 16 + 4 + 4 + 16 + 1 + 32
     );
-    let good_codec = vec![with_codec(0).encode(), with_codec(1).encode()];
+    let good_codec = vec![
+        with_codec(0).encode().unwrap(),
+        with_codec(1).encode().unwrap(),
+    ];
     assert_eq!(
         with_codec(0).agreement(&good_codec).unwrap().unwrap(),
         vec![[1; 16], [2; 16]]
@@ -93,7 +73,10 @@ fn pool_agreement_checks_identity_layout_world_and_rank_bindings() {
             ..peer.clone()
         },
     ] {
-        assert!(zero.agreement(&[zero.encode(), bad.encode()]).is_err());
+        assert!(
+            zero.agreement(&[zero.encode().unwrap(), bad.encode().unwrap()])
+                .is_err()
+        );
         assert!(bad.agreement(&good).is_err());
     }
 }
@@ -107,7 +90,10 @@ fn connected() -> (TcpStream, TcpStream) {
 fn ranks(enabled: bool) -> (Option<PoolPeers>, Option<PoolPeers>) {
     let (zero, peer) = connected();
     let addresses = vec![(zero.peer_addr().unwrap(), zero.local_addr().unwrap())];
-    let records = vec![offer(0, enabled).encode(), offer(1, enabled).encode()];
+    let records = vec![
+        offer(0, enabled).encode().unwrap(),
+        offer(1, enabled).encode().unwrap(),
+    ];
     let peer_records = records.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
@@ -184,8 +170,14 @@ fn offer_world(rank: usize, world: usize, enabled: bool) -> PoolOffer {
 
 #[test]
 fn pool_rendezvous_rejects_wrong_role_and_mismatched_address_count() {
-    let records2 = vec![offer(0, true).encode(), offer(1, true).encode()];
-    let disabled2 = vec![offer(0, false).encode(), offer(1, false).encode()];
+    let records2 = vec![
+        offer(0, true).encode().unwrap(),
+        offer(1, true).encode().unwrap(),
+    ];
+    let disabled2 = vec![
+        offer(0, false).encode().unwrap(),
+        offer(1, false).encode().unwrap(),
+    ];
     let addr: SocketAddr = "127.0.0.1:42000".parse().unwrap();
 
     // pool_rank_zero requires rank 0 in both enabled and disabled modes.
@@ -224,9 +216,9 @@ fn pool_rendezvous_rejects_wrong_role_and_mismatched_address_count() {
     assert!(err.to_string().contains("needs a peer rank"), "{err}");
 
     let records3 = vec![
-        offer_world(0, 3, true).encode(),
-        offer_world(1, 3, true).encode(),
-        offer_world(2, 3, true).encode(),
+        offer_world(0, 3, true).encode().unwrap(),
+        offer_world(1, 3, true).encode().unwrap(),
+        offer_world(2, 3, true).encode().unwrap(),
     ];
     let err = pool_rank_zero(offer_world(0, 3, true), &records3, &[(addr, addr)], |_| {
         panic!("send must not run with missing peer addresses")
@@ -265,7 +257,7 @@ fn pool_rendezvous_rejects_wrong_role_and_mismatched_address_count() {
             ..offer(0, true)
         };
         for bad in [&bad_rank, &bad_world] {
-            let err = bad.encode_checked().unwrap_err();
+            let err = bad.encode().unwrap_err();
             assert!(err.to_string().contains("wire limit"), "{err}");
             let err = bad.agreement(&[]).unwrap_err();
             assert!(err.to_string().contains("wire limit"), "{err}");
@@ -295,7 +287,10 @@ fn pool_rank_zero_accepts_ipv4_mapped_ipv6_peer_addresses() {
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
         mapped_remote.ip()
     ));
-    let records = vec![offer(0, true).encode(), offer(1, true).encode()];
+    let records = vec![
+        offer(0, true).encode().unwrap(),
+        offer(1, true).encode().unwrap(),
+    ];
     let (tx, rx) = std::sync::mpsc::channel::<Vec<Vec<u8>>>();
     let (zero, peer) = std::thread::scope(|scope| {
         let peer_records = records.clone();
@@ -334,69 +329,11 @@ fn pool_rank_zero_accepts_ipv4_mapped_ipv6_peer_addresses() {
     );
 }
 
-fn dual_stack_ipv6_available() -> bool {
-    if !ipv6_loopback_available() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        // SAFETY: Creates an IPv6 probe socket to check whether `IPV6_V6ONLY = 0` is permitted.
-        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
-        if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            if is_dual_stack_unavailable(&error) {
-                return false;
-            }
-            panic!("unexpected error creating IPv6 probe socket: {error}");
-        }
-        // SAFETY: `fd` is a valid freshly created socket descriptor owned exclusively here.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let v6only: libc::c_int = 0;
-        // SAFETY: `v6only` matches `IPV6_V6ONLY`'s expected `c_int` option length.
-        if unsafe {
-            libc::setsockopt(
-                owned.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                libc::IPV6_V6ONLY,
-                (&v6only as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        } != 0
-        {
-            let error = std::io::Error::last_os_error();
-            if is_dual_stack_unavailable(&error) {
-                return false;
-            }
-            panic!("unexpected error probing IPV6_V6ONLY=0: {error}");
-        }
-        true
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn is_dual_stack_unavailable(error: &std::io::Error) -> bool {
-    if is_ipv6_unavailable(error) || error.kind() == ErrorKind::Unsupported {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
-    ) {
-        return true;
-    }
-    false
-}
-
 #[test]
-fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_keeps_listener_dual_stack() {
-    assert!(PoolListeners::bind(&[]).is_err());
+fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_hands_off_both_family_listeners() {
+    assert!(PeerListeners::bind(&[], None, "a multi-host pool needs a peer rank", "pool").is_err());
 
-    if !dual_stack_ipv6_available() {
+    if !ipv6_loopback_available() {
         return;
     }
 
@@ -404,38 +341,50 @@ fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_keeps_listener_dual_stac
     let mapped_v4: SocketAddr = "[::ffff:127.0.0.1]:42201".parse().unwrap();
     let v6: SocketAddr = "[::1]:42202".parse().unwrap();
 
-    // Mixed IPv4 (plain or mapped) + native IPv6 in either order yields a listener reachable by
-    // both families so the handed-off socket serves disk startup as well.
-    for pairs in [
-        [(v4, v4), (v6, v6)],
-        [(mapped_v4, mapped_v4), (v6, v6)],
-        [(v6, v6), (v4, v4)],
-    ] {
-        let listeners = PoolListeners::bind(&pairs).unwrap();
-        assert!(listeners.advertised_address(v4).unwrap().is_ipv4());
-        assert!(listeners.advertised_address(v6).unwrap().is_ipv6());
-        let primary = listeners.into_primary().unwrap();
-        let port = primary.local_addr().unwrap().port();
-        assert!(primary.local_addr().unwrap().is_ipv6());
-        let _c4 =
-            TcpStream::connect_timeout(&SocketAddr::new(v4.ip(), port), Duration::from_secs(2))
-                .unwrap();
-        let (_, accepted4) = primary.accept().unwrap();
+    // Mixed IPv4 (plain or mapped) + native IPv6 in either order binds portable per-family
+    // listeners and reuses both slots when handed off into a subsequent bind().
+    for locals in [[v4, v6], [mapped_v4, v6], [v6, v4]] {
+        let listeners = PeerListeners::bind(&locals, None, "empty", "pool").unwrap();
+        let adv4 = listeners.advertised_address(v4).unwrap();
+        let adv6 = listeners.advertised_address(v6).unwrap();
+        assert!(adv4.is_ipv4());
+        assert!(adv6.is_ipv6());
+        let p4 = listeners.v4_port().unwrap();
+        let p6 = listeners.v6_port().unwrap();
+        assert_eq!(adv4.port(), p4);
+        assert_eq!(adv6.port(), p6);
+
+        let reused = PeerListeners::bind(&locals, Some(listeners), "empty", "disk").unwrap();
+        assert_eq!(reused.v4_port(), Some(p4));
+        assert_eq!(reused.v6_port(), Some(p6));
+
+        let _c4 = TcpStream::connect_timeout(&SocketAddr::new(v4.ip(), p4), Duration::from_secs(2))
+            .unwrap();
+        let (_, accepted4) = reused.v4().unwrap().accept().unwrap();
         assert!(peer_ip_matches(accepted4.ip(), v4.ip()));
-        let _c6 =
-            TcpStream::connect_timeout(&SocketAddr::new(v6.ip(), port), Duration::from_secs(2))
-                .unwrap();
-        let (_, accepted6) = primary.accept().unwrap();
+
+        let _c6 = TcpStream::connect_timeout(&SocketAddr::new(v6.ip(), p6), Duration::from_secs(2))
+            .unwrap();
+        let (_, accepted6) = reused.v6().unwrap().accept().unwrap();
         assert!(peer_ip_matches(accepted6.ip(), v6.ip()));
     }
 
+    // Handing off a single-family IPv4 listener into a mixed IPv4+IPv6 bind reuses the IPv4 slot
+    // and binds a fresh IPv6 listener rather than dropping IPv6 reachability.
+    let v4_only = PeerListeners::bind(&[v4], None, "empty", "pool").unwrap();
+    let v4_port = v4_only.v4_port().unwrap();
+    assert!(v4_only.v6_port().is_none());
+    let upgraded = PeerListeners::bind(&[v4, v6], Some(v4_only), "empty", "disk").unwrap();
+    assert_eq!(upgraded.v4_port(), Some(v4_port));
+    assert!(upgraded.v6_port().is_some());
+
     // Full 3-rank join with rank 1 over mapped IPv4 and rank 2 over native IPv6, preceded by a
     // stray closed TCP connection and a trailing-byte HELLO frame, and verifying the returned
-    // listener still accepts both families on its handed-off port.
+    // PeerListeners keeps both IPv4 and native IPv6 slots reachable on their handed-off ports.
     let records = vec![
-        offer_world(0, 3, true).encode(),
-        offer_world(1, 3, true).encode(),
-        offer_world(2, 3, true).encode(),
+        offer_world(0, 3, true).encode().unwrap(),
+        offer_world(1, 3, true).encode().unwrap(),
+        offer_world(2, 3, true).encode().unwrap(),
     ];
     let (tx1, rx1) = std::sync::mpsc::channel::<Vec<u8>>();
     let (tx2, rx2) = std::sync::mpsc::channel::<Vec<u8>>();
@@ -499,27 +448,35 @@ fn pool_rank_zero_handles_mixed_ipv4_and_ipv6_peers_and_keeps_listener_dual_stac
         [2, 22]
     );
 
-    // Confirm the handed-off listener remains reachable on both IPv4 and native IPv6.
+    // Confirm both handed-off family listeners remain reachable on IPv4 and native IPv6.
     let (handed_off, _) = zero.listener.take().unwrap();
-    handed_off.set_nonblocking(false).unwrap();
-    let port = handed_off.local_addr().unwrap().port();
+    let v4_listener = handed_off.v4().unwrap();
+    let v6_listener = handed_off.v6().unwrap();
+    v4_listener.set_nonblocking(false).unwrap();
+    v6_listener.set_nonblocking(false).unwrap();
+    let port4 = handed_off.v4_port().unwrap();
+    let port6 = handed_off.v6_port().unwrap();
     let _c_v4 = TcpStream::connect_timeout(
-        &SocketAddr::new(mapped_v4.ip().to_canonical(), port),
+        &SocketAddr::new(mapped_v4.ip().to_canonical(), port4),
         Duration::from_secs(2),
     )
     .unwrap();
-    let (_, a_v4) = handed_off.accept().unwrap();
+    let (_, a_v4) = v4_listener.accept().unwrap();
     assert!(peer_ip_matches(a_v4.ip(), mapped_v4.ip()));
-    let _c_v6 = TcpStream::connect_timeout(&SocketAddr::new(v6.ip(), port), Duration::from_secs(2))
-        .unwrap();
-    let (_, a_v6) = handed_off.accept().unwrap();
+    let _c_v6 =
+        TcpStream::connect_timeout(&SocketAddr::new(v6.ip(), port6), Duration::from_secs(2))
+            .unwrap();
+    let (_, a_v6) = v6_listener.accept().unwrap();
     assert!(peer_ip_matches(a_v6.ip(), v6.ip()));
 }
 
 #[test]
 fn pool_rank_zero_caps_hello_wait_to_remaining_rendezvous_deadline() {
     let addr: SocketAddr = "127.0.0.1:42300".parse().unwrap();
-    let records = vec![offer(0, true).encode(), offer(1, true).encode()];
+    let records = vec![
+        offer(0, true).encode().unwrap(),
+        offer(1, true).encode().unwrap(),
+    ];
     let mut held_silent: Option<TcpStream> = None;
 
     let started = Instant::now();

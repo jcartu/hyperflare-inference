@@ -9,7 +9,7 @@ use flare_selene::{Result, record};
 
 pub fn pool_rank_zero(offer: PoolOffer, peers: &mut [RankStream]) -> Result<Option<PoolPeers>> {
     use crate::execution::rendezvous;
-    let encoded = offer.encode_checked()?;
+    let encoded = offer.encode()?;
     let records = rendezvous::share_records(peers, encoded)?;
     // Disabled ranks do not need TCP addresses or a pool connection.
     let addresses = if offer.enabled {
@@ -29,7 +29,7 @@ pub fn pool_rank_zero(offer: PoolOffer, peers: &mut [RankStream]) -> Result<Opti
 
 pub fn pool_peer(offer: PoolOffer, stream: &mut RankStream) -> Result<Option<PoolPeers>> {
     use crate::execution::rendezvous;
-    let encoded = offer.encode_checked()?;
+    let encoded = offer.encode()?;
     let records = rendezvous::exchange_record(stream, &encoded, offer.world)?;
     let world = offer.world;
     flare_selene::pool::pool_peer(offer, &records, || {

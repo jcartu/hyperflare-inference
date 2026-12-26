@@ -26,14 +26,15 @@ use crate::{
     geometry::invalid,
     record,
     shard::{
-        AGREED, HANDSHAKE_TIMEOUT, HELLO, IDLE, Link, Peer, Reader, SUMMARY, Writer,
-        agree_with_packed, decode_agreed, decode_summary, encode_agreed, nonce, serve, summary,
+        AGREED, HANDSHAKE_TIMEOUT, HELLO, IDLE, Link, Peer, PeerListeners, Reader, SUMMARY, Writer,
+        agree_with_packed, decode_agreed, decode_summary, encode_agreed, nonce, peer_ip_matches,
+        serve, summary,
     },
 };
 use std::{
     collections::HashMap,
     io::ErrorKind,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     sync::mpsc::Receiver,
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -189,24 +190,20 @@ pub fn join_rank_zero(
     // from every peer on the interface that peer already uses.
     let remote: Vec<SocketAddr> = addresses.iter().map(|(remote, _)| *remote).collect();
     let local: Vec<SocketAddr> = addresses.iter().map(|(_, local)| *local).collect();
-    let (pool_listener, token) = match pool_listener {
-        Some((listener, token)) => (Some(listener), token),
+    let (pool_listeners, token) = match pool_listener {
+        Some((listeners, token)) => (Some(listeners), token),
         None => (None, nonce()?),
     };
-    let listener = if enabled && pool_listener.is_none() {
-        let wildcard = match local.first().map(|local| local.is_ipv4()) {
-            Some(true) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            Some(false) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-            None => return Err(invalid("a multi-host prefix store needs a peer rank")),
-        };
-        Some(
-            TcpListener::bind(wildcard)
-                .map_err(|error| record::io_failure("listen for prefix record peers", error))?,
-        )
+    let listeners = if enabled {
+        Some(PeerListeners::bind(
+            &local,
+            pool_listeners,
+            "a multi-host prefix store needs a peer rank",
+            "prefix record peers",
+        )?)
     } else {
-        pool_listener
+        None
     };
-    let listener = listener.filter(|_| enabled);
     let world = addresses.len() + 1;
     let layout = prepared
         .as_ref()
@@ -222,18 +219,14 @@ pub fn join_rank_zero(
     let mut offers = vec![Vec::new()];
     for peer_local in &local {
         let mut offer = vec![enabled as u8];
-        if let Some(listener) = &listener {
-            let port = listener
-                .local_addr()
-                .map_err(|error| record::io_failure("inspect the prefix record listener", error))?
-                .port();
-            let address = SocketAddr::new(peer_local.ip(), port);
+        if let Some(listeners) = &listeners {
+            let address = listeners.advertised_address(*peer_local)?.to_string();
             offer.extend(token);
             offer.extend(layout.unwrap_or_default());
             offer.extend(limit.unwrap_or_default().to_le_bytes());
             offer.push(compression_tag(compression));
-            offer.extend((address.to_string().len() as u32).to_le_bytes());
-            offer.extend(address.to_string().as_bytes());
+            offer.extend((address.len() as u32).to_le_bytes());
+            offer.extend(address.as_bytes());
         }
         offers.push(offer);
     }
@@ -277,7 +270,7 @@ pub fn join_rank_zero(
     let Some(prepared) = prepared else {
         return Ok(None);
     };
-    let Some(listener) = listener else {
+    let Some(listeners) = listeners else {
         if prepared.shard_rank.is_some()
             && prepared.memory_pool.is_none()
             && prepared.directory_lock.is_none()
@@ -307,50 +300,15 @@ pub fn join_rank_zero(
         prepared.resolved.disk_limit = prepared.resolved.disk_limit.min(minimum);
         prepared.disk_budget.set_limit(prepared.resolved.disk_limit);
     }
-    let mut links: Vec<Option<Link>> = (1..world).map(|_| None).collect();
-    listener
-        .set_nonblocking(true)
-        .map_err(|error| record::io_failure("configure the prefix record listener", error))?;
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    while links.iter().any(Option::is_none) {
-        if Instant::now() >= deadline {
-            return Err(invalid(
-                "peer ranks did not connect their prefix record connections",
-            ));
-        }
-        let stream = match listener.accept() {
-            Ok((stream, address)) => (stream, address),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                std::thread::sleep(IDLE);
-                continue;
-            }
-            Err(error) => {
-                return Err(record::io_failure("accept a prefix record peer", error));
-            }
-        };
-        let (stream, address) = stream;
-        let mut link = Link::new(stream)?;
-        let Ok(hello) = link.expect(HELLO, HANDSHAKE_TIMEOUT) else {
-            continue;
-        };
-        let mut reader = Reader(&hello);
-        let (Ok(offered), Ok(rank), Ok(peer_layout)) =
-            (reader.take(16), reader.u32(), reader.take(16))
-        else {
-            continue;
-        };
-        let rank = rank as usize;
-        if offered != token
-            || !(1..world).contains(&rank)
-            || links[rank - 1].is_some()
-            || address.ip().to_canonical() != remote[rank - 1].ip().to_canonical()
-            || Some(peer_layout) != layout.as_ref().map(|layout| layout.as_slice())
-        {
-            continue;
-        }
-        links[rank - 1] = Some(link);
-    }
-    let mut links: Vec<Link> = links.into_iter().map(Option::unwrap).collect();
+    let mut links = accept_disk_links(
+        &listeners,
+        token,
+        world,
+        &remote,
+        layout.as_ref(),
+        CONNECT_TIMEOUT,
+        HANDSHAKE_TIMEOUT,
+    )?;
     let summaries = links
         .iter_mut()
         .map(|link| decode_summary(&link.expect(SUMMARY, REPLY_TIMEOUT)?))
@@ -540,6 +498,96 @@ pub fn join_peer(
         pool: prepared.pool.take(),
         summary,
     }))
+}
+
+fn accept_disk_links(
+    listeners: &PeerListeners,
+    token: [u8; 16],
+    world: usize,
+    remote: &[SocketAddr],
+    layout: Option<&[u8; 16]>,
+    connect_timeout: Duration,
+    handshake_timeout: Duration,
+) -> Result<Vec<Link>> {
+    let mut links: Vec<Option<Link>> = (1..world).map(|_| None).collect();
+    listeners.set_nonblocking("the prefix record")?;
+    let deadline = Instant::now() + connect_timeout;
+    while links.iter().any(Option::is_none) {
+        let mut accepted_any = false;
+        for listener in listeners.listeners() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(invalid(
+                    "peer ranks did not connect their prefix record connections",
+                ));
+            }
+            let (stream, address) = match listener.accept() {
+                Ok(pair) => {
+                    accepted_any = true;
+                    pair
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(record::io_failure("accept a prefix record peer", error));
+                }
+            };
+            let mut link = Link::new(stream)?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(invalid(
+                    "peer ranks did not connect their prefix record connections",
+                ));
+            }
+            let Ok(hello) = link.expect(HELLO, handshake_timeout.min(remaining)) else {
+                continue;
+            };
+            let mut reader = Reader(&hello);
+            let (Ok(offered), Ok(rank), Ok(peer_layout)) =
+                (reader.take(16), reader.u32(), reader.take(16))
+            else {
+                continue;
+            };
+            let rank = rank as usize;
+            if offered != token
+                || !(1..world).contains(&rank)
+                || links[rank - 1].is_some()
+                || !peer_ip_matches(address.ip(), remote[rank - 1].ip())
+                || Some(peer_layout) != layout.map(|layout| layout.as_slice())
+                || reader.end().is_err()
+            {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(invalid(
+                    "peer ranks did not connect their prefix record connections",
+                ));
+            }
+            links[rank - 1] = Some(link);
+            if links.iter().all(Option::is_some) {
+                break;
+            }
+        }
+        if !accepted_any && links.iter().any(Option::is_none) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(invalid(
+                    "peer ranks did not connect their prefix record connections",
+                ));
+            }
+            std::thread::sleep(IDLE.min(remaining));
+        }
+    }
+    Ok(links.into_iter().map(Option::unwrap).collect())
 }
 
 #[cfg(test)]

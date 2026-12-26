@@ -10,12 +10,11 @@ use flare_selene::{
         sharded::{join_peer, join_rank_zero},
     },
     pool::{Budget, PoolBuilder, PoolOffer, PoolOptions, pool_peer, pool_rank_zero},
-    testing::{IdentityRegistrar, SimulatedGpu, geometry},
+    testing::{IdentityRegistrar, SimulatedGpu, geometry, ipv6_loopback_available},
 };
 use selene_manager::testing::Manager;
 use std::{
-    io::ErrorKind,
-    net::{SocketAddr, TcpListener},
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, mpsc},
     thread,
@@ -49,86 +48,6 @@ impl CopierFactory for TestCopiers {
     }
 }
 
-fn ipv6_loopback_available() -> bool {
-    match TcpListener::bind("[::1]:0") {
-        Ok(probe) => {
-            drop(probe);
-            true
-        }
-        Err(error) if is_ipv6_unavailable(&error) => false,
-        Err(error) => panic!("unexpected error probing IPv6 loopback: {error}"),
-    }
-}
-
-fn is_ipv6_unavailable(error: &std::io::Error) -> bool {
-    if error.kind() == ErrorKind::AddrNotAvailable {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EADDRNOTAVAIL | libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
-    ) {
-        return true;
-    }
-    false
-}
-
-fn dual_stack_ipv6_available() -> bool {
-    if !ipv6_loopback_available() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
-        if fd < 0 {
-            let error = std::io::Error::last_os_error();
-            if is_dual_stack_unavailable(&error) {
-                return false;
-            }
-            panic!("unexpected error creating IPv6 probe socket: {error}");
-        }
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        let v6only: libc::c_int = 0;
-        if unsafe {
-            libc::setsockopt(
-                owned.as_raw_fd(),
-                libc::IPPROTO_IPV6,
-                libc::IPV6_V6ONLY,
-                (&v6only as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        } != 0
-        {
-            let error = std::io::Error::last_os_error();
-            if is_dual_stack_unavailable(&error) {
-                return false;
-            }
-            panic!("unexpected error probing IPV6_V6ONLY=0: {error}");
-        }
-        true
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-
-fn is_dual_stack_unavailable(error: &std::io::Error) -> bool {
-    if is_ipv6_unavailable(error) || error.kind() == ErrorKind::Unsupported {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(
-        error.raw_os_error(),
-        Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
-    ) {
-        return true;
-    }
-    false
-}
-
 fn unlimited() -> Budget {
     Budget {
         host: Ok(u64::MAX),
@@ -138,7 +57,7 @@ fn unlimited() -> Budget {
 
 #[test]
 fn mixed_ipv4_and_native_ipv6_pool_listener_completes_disk_join() {
-    if !dual_stack_ipv6_available() {
+    if !ipv6_loopback_available() {
         return;
     }
 
@@ -170,9 +89,9 @@ fn mixed_ipv4_and_native_ipv6_pool_listener_completes_disk_join() {
 
     // 1. Pool rendezvous with IPv4 rank 1 first and native IPv6 rank 2 second.
     let offer_records = vec![
-        make_offer(0).encode_checked().unwrap(),
-        make_offer(1).encode_checked().unwrap(),
-        make_offer(2).encode_checked().unwrap(),
+        make_offer(0).encode().unwrap(),
+        make_offer(1).encode().unwrap(),
+        make_offer(2).encode().unwrap(),
     ];
     let (pool_tx1, pool_rx1) = mpsc::channel::<Vec<u8>>();
     let (pool_tx2, pool_rx2) = mpsc::channel::<Vec<u8>>();
@@ -207,17 +126,20 @@ fn mixed_ipv4_and_native_ipv6_pool_listener_completes_disk_join() {
         (z, h1.join().unwrap(), h2.join().unwrap())
     });
 
-    let pool_listener_port = zero_peers
+    let handed_off = &zero_peers
         .listener
         .as_ref()
-        .expect("rank zero must hand off its dual-stack listener")
-        .0
-        .local_addr()
-        .unwrap()
-        .port();
+        .expect("rank zero must hand off its family-matched listeners")
+        .0;
+    let pool_v4_port = handed_off
+        .v4_port()
+        .expect("mixed-family handoff must include an IPv4 listener");
+    let pool_v6_port = handed_off
+        .v6_port()
+        .expect("mixed-family handoff must include an IPv6 listener");
 
     // 2. Start pool + prepare disk-backed offload stores on all three ranks, passing the handed-off
-    //    pool listener into rank zero's PreparedPool.
+    //    per-family pool listeners into rank zero's PreparedPool.
     let factory = Arc::new(TestCopiers);
     let make_offload = |rank: usize| PrefixCacheOffload {
         memory_bytes: Some(0),
@@ -310,8 +232,8 @@ fn mixed_ipv4_and_native_ipv6_pool_listener_completes_disk_join() {
     let peer1_startup = p1_init.join().unwrap();
     let peer2_startup = p2_init.join().unwrap();
 
-    // 3. Complete sharded disk join through the handed-off pool listener for both IPv4 rank 1
-    //    and native IPv6 rank 2.
+    // 3. Complete sharded disk join reusing both handed-off per-family pool listeners for IPv4
+    //    rank 1 and native IPv6 rank 2.
     let (offer1_tx, offer1_rx) = mpsc::channel::<Vec<u8>>();
     let (offer2_tx, offer2_rx) = mpsc::channel::<Vec<u8>>();
     let (rec1_tx, rec1_rx) = mpsc::channel::<Vec<u8>>();
@@ -353,19 +275,19 @@ fn mixed_ipv4_and_native_ipv6_pool_listener_completes_disk_join() {
             let r2 = rec2_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             let o2 = offers.remove(2);
             let o1 = offers.remove(1);
-            // Verify sharded disk join advertised the handed-off dual-stack pool listener port to
+            // Verify sharded disk join reused the handed-off per-family pool listener ports for
             // both the IPv4 peer (rank 1) and the native-IPv6 peer (rank 2).
-            let expected_v4 = format!("127.0.0.1:{pool_listener_port}");
-            let expected_v6 = format!("[::1]:{pool_listener_port}");
+            let expected_v4 = format!("127.0.0.1:{pool_v4_port}");
+            let expected_v6 = format!("[::1]:{pool_v6_port}");
             assert!(
                 o1.windows(expected_v4.len())
                     .any(|w| w == expected_v4.as_bytes()),
-                "rank 1 disk offer did not advertise handed-off port {pool_listener_port}"
+                "rank 1 disk offer did not advertise handed-off IPv4 port {pool_v4_port}"
             );
             assert!(
                 o2.windows(expected_v6.len())
                     .any(|w| w == expected_v6.as_bytes()),
-                "rank 2 disk offer did not advertise handed-off port {pool_listener_port}"
+                "rank 2 disk offer did not advertise handed-off IPv6 port {pool_v6_port}"
             );
             offer1_tx.send(o1).unwrap();
             offer2_tx.send(o2).unwrap();
