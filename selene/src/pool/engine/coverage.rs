@@ -159,7 +159,10 @@ impl Coverage {
         }
         let row = if spec.row { row_bytes } else { 0 };
         let length = match (&self.packed[record], &spec.packed) {
-            (None, None) => u64::from(spec.page_count) * page_bytes + row,
+            (None, None) => u64::from(spec.page_count)
+                .checked_mul(page_bytes)
+                .and_then(|bytes| bytes.checked_add(row))
+                .ok_or_else(|| format!("window {} length overflows", spec.index))?,
             (Some(_), Some(window)) => {
                 let units = self
                     .pinned_units(spec)
@@ -167,7 +170,10 @@ impl Coverage {
                 if units != window.units {
                     return Err("window differs from pinned selection".into());
                 }
-                units.iter().map(|u| u.stored_length).sum()
+                units
+                    .iter()
+                    .try_fold(0u64, |sum, u| sum.checked_add(u.stored_length))
+                    .ok_or_else(|| format!("window {} packed length overflows", spec.index))?
             }
             _ => return Err("window representation differs from pinned selection".into()),
         };
@@ -271,5 +277,21 @@ mod tests {
         let mut tail = Coverage::new(vec![record(3, 0, true)]);
         tail.accept(&window(0, 0, 3, 0, true), PAGE, ROW).unwrap();
         assert!(tail.complete());
+    }
+
+    #[test]
+    fn accept_rejects_raw_length_overflow() {
+        let mut cov = Coverage::new(vec![record(0, 1u32 << 31, false)]);
+        let spec = wire::WindowSpec {
+            index: 0,
+            record: 0,
+            first_page: 0,
+            page_count: 1u32 << 31,
+            row: false,
+            length: 0,
+            ..Default::default()
+        };
+        let err = cov.accept(&spec, 1u64 << 33, ROW).unwrap_err();
+        assert!(err.contains("overflow"), "unexpected error: {err}");
     }
 }
